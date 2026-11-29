@@ -1,7 +1,7 @@
 # PR:feat(query-recorder): support retention_size record-count limit
 
 **目标分支**:svenshi/oxidns `v1.8.0`(issue #446 所在里程碑)
-**来源分支**:SharerMax/oxidns `feat/query-recorder-retention-size`(4 个提交,基于 `upstream/v1.8.0` @ `31a011af`)
+**来源分支**:SharerMax/oxidns `feat/query-recorder-retention-size`(5 个提交,基于 `upstream/v1.8.0` @ `31a011af`)
 **创建命令**:
 
 ```bash
@@ -39,6 +39,7 @@ gh pr create \
 | `6f814963` | feat(query-recorder): support retention_size record-count limit |
 | `80498d8d` | docs(query-recorder): document retention_size in webui and website |
 | `e154dc81` | perf(query-recorder): skip size-limit check on empty flushes |
+| `8cd6c86b` | feat(query-recorder): show retention_size in plugin detail summary |
 
 ## 变更明细
 
@@ -59,6 +60,7 @@ gh pr create \
 
 - `lib/plugin-definitions/executor.ts`:`query_recorder` configSchema 在 `retention_days` 后新增 `retention_size`(number,非必填,无 default,`example: "1000"`);
 - `lib/plugin-definitions/docs.ts` + `lib/i18n/locales/{zh-CN,en-US}/{docs,plugin-defined}.ts`:字段 label / description / docs 串(含 i18n 覆盖审计要求的 example 条目)。
+- `components/plugins/kinds/query-recorder.tsx` + `lib/i18n/keys.ts` + `locales/{zh-CN,en-US}/webui.ts`:详情页摘要新增"保留条数"项;缺省渲染显式的"不限制/No limit"占位(缺省 = 无上限,不是运行时默认值,不复用"默认值"标签)。
 
 **Website**(`website/`):
 

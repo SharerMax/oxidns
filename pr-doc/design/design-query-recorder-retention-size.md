@@ -142,6 +142,7 @@ checkpoint → 记录 before →
 ## 7. 文档与 WebUI 同步(已落地)
 
 - `webui/lib/plugin-definitions/executor.ts`:新增 `retention_size` 字段(number,非必填,无 default,`example: "1000"`);i18n 覆盖审计要求 example 也有 locale 条目,en/zh 均补齐。
+- `webui/components/plugins/kinds/query-recorder.tsx`:详情页 `summaryItems` 在"保留天数"旁新增"保留条数"项;**缺省渲染独立的"不限制/No limit"占位**而非 `common.defaultValue`——缺省语义是"无上限",不是运行时默认值(初版同步遗漏该组件,review 指出后补齐,提交 `8cd6c86b`)。
 - `webui/lib/plugin-definitions/docs.ts` + `webui/lib/i18n/locales/{zh-CN,en-US}/{docs,plugin-defined}.ts`:字段说明串。
 - `website/docs/plugin-reference/executor/observability.mdx`(中)与英文 i18n 副本:配置示例、`#### retention_size` 小节、行为说明(生效时机、大库收缩等待、写入放大)。
 - `website/docs/scenarios.md`(中)与英文副本:recorder 示例补充 `retention_size: 1000`。
