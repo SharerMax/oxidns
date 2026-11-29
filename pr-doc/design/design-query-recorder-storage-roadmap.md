@@ -25,7 +25,7 @@ OpenWrt 的 `/tmp` 即 tmpfs:把 `path` 配置为 `/tmp/query-recorder.sqlite`,�
 
 - 配套要点:`retention_size` 设小——文件常驻 RAM,tmpfs 占用即文件大小,两者是绝配;
 - 代价:重启丢历史(调试场景无伤);RAM 占用由上限直接约束;
-- 文档建议:插件参考与 scenarios 补一段"存储受限设备推荐"说明(tmpfs + 小上限 + 调试完关闭)。
+- 文档建议:插件参考与 scenarios 补一段"存储受限设备推荐"说明(tmpfs + 小上限 + 调试完关闭)。插件参考中英已补入(提交 `147228fb`)。
 
 其余代码方向都是为"必须持久化"的场景准备的。
 

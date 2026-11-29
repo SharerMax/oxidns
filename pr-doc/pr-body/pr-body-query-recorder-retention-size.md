@@ -1,7 +1,7 @@
 # PR:feat(query-recorder): support retention_size record-count limit
 
 **目标分支**:svenshi/oxidns `v1.8.0`(issue #446 所在里程碑)
-**来源分支**:SharerMax/oxidns `feat/query-recorder-retention-size`(5 个提交,基于 `upstream/v1.8.0` @ `31a011af`)
+**来源分支**:SharerMax/oxidns `feat/query-recorder-retention-size`(7 个提交,基于 `upstream/v1.8.0` @ `31a011af`)
 **创建命令**:
 
 ```bash
@@ -41,6 +41,7 @@ gh pr create \
 | `e154dc81` | perf(query-recorder): skip size-limit check on empty flushes |
 | `8cd6c86b` | feat(query-recorder): show retention_size in plugin detail summary |
 | `8dbab8b7` | docs(query-recorder): clarify retention_size convergence wording |
+| `147228fb` | docs(query-recorder): recommend tmpfs for storage-constrained devices |
 
 ## 变更明细
 
@@ -67,6 +68,7 @@ gh pr create \
 
 - `docs/plugin-reference/executor/observability.mdx` 与英文 i18n 副本:配置示例、`#### retention_size` 小节(生效时机、`retention_size: 1` 近似"仅内存 tail"用法)、行为说明(大库收缩等待周期清理、写入放大);
 - `docs/scenarios.md` 与英文副本:recorder 示例补充 `retention_size: 1000`。
+- 行为说明(中英)新增存储受限设备建议:`path` 指向内存盘(tmpfs,通常是 `/tmp`)实现零闪存写入、重启即清,配合较小 `retention_size` 约束常驻内存,调试结束后停用插件。
 
 ## 影响面
 
