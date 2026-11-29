@@ -24,7 +24,7 @@ gh pr create \
 方案要点:
 
 1. **双阈值保留**——周期清理扩展为先按时间过期(`created_at_ms < cutoff`,现状),再按条数裁剪(重算 `COUNT(*)`,删除最旧超额,保留最新);
-2. **writer 线程内联强制**——每次实际写入后检查条数,超限立即裁剪到上限(单次至多一个删除批次;空 flush 与空闲周期唤醒跳过,空闲实例零 COUNT),使小上限成为与流量速率无关的**硬上界**;`retention_size` 缺省 = 不限制,旧行为逐字节不变;
+2. **writer 线程内联强制**——每次实际写入后检查条数,超限立即开始裁剪(单次至多一个删除批次;大超额随写入逐步收敛,一次性收敛与空间回收由周期清理兜底;空 flush 与空闲周期唤醒跳过,空闲实例零 COUNT),使小上限成为与流量速率无关的**硬上界**;`retention_size` 缺省 = 不限制,旧行为逐字节不变;
 3. **可观测性**——空间回收日志拆分 `deleted_expired` / `deleted_overflow`,受限设备可确认哪个阈值在生效。
 
 ## 合入基线
@@ -40,6 +40,7 @@ gh pr create \
 | `80498d8d` | docs(query-recorder): document retention_size in webui and website |
 | `e154dc81` | perf(query-recorder): skip size-limit check on empty flushes |
 | `8cd6c86b` | feat(query-recorder): show retention_size in plugin detail summary |
+| `8dbab8b7` | docs(query-recorder): clarify retention_size convergence wording |
 
 ## 变更明细
 
