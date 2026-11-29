@@ -1,10 +1,10 @@
 # 设计:query_recorder 存储预算与体积优化
 
-状态:设计定稿,未实现
+状态:部分实施——条数上限切片已由 issue #446 以 `retention_size` 落地于 v1.8.0(上限执行点决策反转,论证见 design-query-recorder-retention-size.md);其余切片未实施,后续路线与优先级见 design-query-recorder-storage-roadmap.md
 需求来源:无(存储受限设备部署实践,来源为插件实现分析)
 基线:main @ `ad2046d3`(v1.7.1)
 范围:`src/plugin/executor/query_recorder/{mod,model,backend,store,capture,payload,api,tests,v2_tests}.rs`、`webui/lib/plugin-definitions/executor.ts`、WebUI locale、`website/docs/plugin-reference/executor/observability.mdx` 及英文 i18n
-取代:无(首版)
+取代:无(首版);条数上限切片的最终设计由 design-query-recorder-retention-size.md 承接
 
 ## 0. 背景与诉求
 
