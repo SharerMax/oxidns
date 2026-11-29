@@ -41,6 +41,7 @@ issue 提出两个方案:① 新增 `retention_size` 与 `retention_days` 配合
 - *允许 `retention_days: 0`*:见 §1,`retention_size: 1` 已覆盖;避免语义重叠。
 - *仅周期清理执行条数上限(软上限)*:峰值 = 1 小时写入量,对 16 MB 级 flash 仍可能超预算;且 `cleanup_interval_hours` 最小 1,用户无法调细。
 - *滞回(超限一个 batch 才裁剪)*:设计期引入,实现期否决——集成测试暴露稳态上界变成 `retention_size + batch_size`,`retention_size` 不再是精确约束,测试断言也失去确定性;改为「超限即裁剪」后上界精确、语义更简,单批限幅已提供有界性。
+- *空 flush 也执行 COUNT(review 修复,提交 `e154dc81`)*:初版在每次 flush 后无条件检查,review 指出空闲 Timeout flush 使启用特性的实例每秒约 5 次无谓 COUNT。已改为仅非空 flush 触发,语义等价(见 §4.4);review 同时建议的原子计数维护再次落入上方计数器否决项。
 - *writer 维护内存计数器替代 `COUNT(*)`*:启用限制时表很小,COUNT 走索引扫描成本可忽略;计数器需要在 insert/delete/clear 三条路径同步状态,复杂度不值。
 - *字节级上限(`retention_bytes`)*:未在需求内,接口已预留。
 - *`persist: false` 内存-only 模式*:可彻底消除 flash 写入,但改变统计/历史 API 的可用性承诺,作为独立后续特性评估。
@@ -103,7 +104,7 @@ checkpoint → 记录 before →
 
 ### 4.4 writer 线程内联强制(`enforce_size_limit`)
 
-- 挂钩点:`flush_pending_coordinated` 末尾(flush 成功后),覆盖 Insert 批满 / Timeout / Disconnected / 测试 Flush 全部路径;coord 的 read/write 守卫分块作用域,flush 守卫先释放再取 `write_access`,无死锁。
+- 挂钩点:`flush_pending_coordinated` 末尾,**仅在实际写入记录的 flush 后执行**(空 flush / 空闲 Timeout 跳过——条数只会因写入增长;启动时已超限的库由首条到达的写入或周期清理收敛,无语义缺口)。覆盖 Insert 批满 / 非空 Timeout / Disconnected / 测试 Flush 路径;coord 的 read/write 守卫分块作用域,flush 守卫先释放再取 `write_access`,无死锁。
 - 流程:`COUNT(*)` → `excess = retained - max_records` → 超限则取 `write_access`(与共享文件上其他 recorder 的维护互斥,语义对齐 Cleanup 命令路径)→ `delete_batch(Oldest(excess))`(内部限幅单批)→ `PRAGMA wal_checkpoint(PASSIVE)`(忽略结果;PASSIVE 对并发 reader 无阻塞)。
 - 失败仅 `warn!`,不中断 writer 循环(与周期清理「失败只告警」容错语义一致)。
 - `retention_size` 为 `None` 时零开销(无查询)。

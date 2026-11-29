@@ -1,7 +1,7 @@
 # PR:feat(query-recorder): support retention_size record-count limit
 
 **目标分支**:svenshi/oxidns `v1.8.0`(issue #446 所在里程碑)
-**来源分支**:SharerMax/oxidns `feat/query-recorder-retention-size`(3 个提交,基于 `upstream/v1.8.0` @ `31a011af`)
+**来源分支**:SharerMax/oxidns `feat/query-recorder-retention-size`(4 个提交,基于 `upstream/v1.8.0` @ `31a011af`)
 **创建命令**:
 
 ```bash
@@ -24,7 +24,7 @@ gh pr create \
 方案要点:
 
 1. **双阈值保留**——周期清理扩展为先按时间过期(`created_at_ms < cutoff`,现状),再按条数裁剪(重算 `COUNT(*)`,删除最旧超额,保留最新);
-2. **writer 线程内联强制**——每次后台 flush 后检查条数,超限立即裁剪到上限(单次至多一个删除批次),使小上限成为与流量速率无关的**硬上界**;`retention_size` 缺省 = 不限制,旧行为逐字节不变;
+2. **writer 线程内联强制**——每次实际写入后检查条数,超限立即裁剪到上限(单次至多一个删除批次;空 flush 与空闲周期唤醒跳过,空闲实例零 COUNT),使小上限成为与流量速率无关的**硬上界**;`retention_size` 缺省 = 不限制,旧行为逐字节不变;
 3. **可观测性**——空间回收日志拆分 `deleted_expired` / `deleted_overflow`,受限设备可确认哪个阈值在生效。
 
 ## 合入基线
@@ -38,6 +38,7 @@ gh pr create \
 | `90ae9ef2` | Merge branch 'fix/v1.8.0-fmt'(第二父 `4abc93db` style: fix rustfmt drift on v1.8.0 baseline) |
 | `6f814963` | feat(query-recorder): support retention_size record-count limit |
 | `80498d8d` | docs(query-recorder): document retention_size in webui and website |
+| `e154dc81` | perf(query-recorder): skip size-limit check on empty flushes |
 
 ## 变更明细
 
@@ -49,7 +50,7 @@ gh pr create \
 - `store.rs`:
   - 新增 `CleanupScope::{OlderThan(i64), Oldest(usize), All}`,`delete_batch` 统一按 `created_at_ms,id` 升序选批(`Oldest` 内部限幅 `min(n, CLEANUP_BATCH_SIZE)`),同一事务内回收孤儿字典;
   - `run_cleanup` 双阶段:时间循环 → 条数循环(每轮重算 COUNT 自校准)→ 既有空间回收不变;
-  - 新增 `enforce_size_limit`:挂钩 `flush_pending_coordinated` 末尾(flush 守卫分块释放后再取 `write_access`,无死锁),超限删除一批 + `wal_checkpoint(PASSIVE)`(忽略结果);失败仅 `warn!`,不中断 writer;`retention_size: None` 时零开销;
+  - 新增 `enforce_size_limit`:挂钩 `flush_pending_coordinated` 末尾,仅在实际写入记录的 flush 后执行(空 flush / 空闲 Timeout 跳过,条数只随写入增长;flush 守卫分块释放后再取 `write_access`,无死锁);超限删除一批 + `wal_checkpoint(PASSIVE)`(忽略结果);失败仅 `warn!`,不中断 writer;`retention_size: None` 时零开销;
   - `flush_pending_coordinated` 改收 `&WriterThreadContext`(参数数控制,避免 clippy `too_many_arguments`);
   - 新增 `record_count` / `excess_records`(i64→usize 饱和钳制)辅助。
 - `api.rs` / `tests.rs` / `v2_tests.rs`:既有构造点补 `retention_size: None`,`cleanup(i64::MAX)` 调用点迁移到 `CleanupPolicy`;新增 5 个用例(见测试)。
