@@ -1,9 +1,9 @@
 # 设计:query_recorder retention_size 条数上限保留
 
-- 状态:已实现并推送(`feat/query-recorder-retention-size` @ origin,基于 `upstream/v1.8.0`)
+- 状态:已实现并推送(`feat/query-recorder-retention-size` @ fork,基于 `upstream/v1.8.0`);含 3 个评审后修复提交:`e1a99d80`(id 单调不复用的等价 AUTOINCREMENT 语义)、`12c8286e`(tail detail fallback)、`cbf66fb2`(大批次写入内联删除收敛)
 - 需求来源:svenshi/oxidns#446「[Feature] query_recorder: 允许配置持久化条目数」;维护者在 issue 中确认方向为「新增 `retention_size` 与 `retention_days` 配合,任一阈值达到即触发清理」
 - 基线:upstream/v1.8.0 @ `31a011af`(v1.8.0 里程碑)
-- 范围:`src/plugin/executor/query_recorder/{model,mod,backend,store,api,tests,v2_tests}.rs`、`webui/lib/plugin-definitions/`、webUI locale(en/zh)、`website/docs/plugin-reference/executor/observability.mdx`、`website/docs/scenarios.md` 及英文 i18n
+- 范围:`src/plugin/executor/query_recorder/{model,mod,backend,store,persistence,api,tests,v2_tests}.rs`、`webui/lib/plugin-definitions/`、webUI locale(en/zh)、`website/docs/plugin-reference/executor/observability.mdx`、`website/docs/scenarios.md` 及英文 i18n
 - 关联:[design-query-recorder-storage-budget.md](design-query-recorder-storage-budget.md) —— 早期综合存储预算设计;本设计落地其「条数上限」切片,并按 issue #446 的场景要求**反转**了该设计对「每次 flush 后做上限检查」的否决(见 §2)
 
 ## 0. 背景与诉求
@@ -29,12 +29,14 @@ issue 提出两个方案:① 新增 `retention_size` 与 `retention_days` 配合
 | 阈值组合 | `retention_days` ∧ `retention_size`,任一超限触发 | 维护者确认;时间与容量两个维度互补 |
 | 缺省语义 | `retention_size` 缺省 = 不限制(`None`) | 旧配置行为逐字节不变;全部新能力 opt-in |
 | **上限执行点** | **writer 线程内联(每次 flush 后检查裁剪)+ 周期任务兜底** | 软上限(仅周期清理)的峰值 = 一个 `cleanup_interval_hours` 的写入量,对 flash 设备仍可能超预算且周期不可调细;issue 要求的是硬上界。内联执行在 writer 线程上,请求热路径零影响 |
-| 内联工作有界性 | 单次 flush 至多一个删除批次(≤ `CLEANUP_BATCH_SIZE`),不做 vacuum | 防止大超额首 flush 长时间写事务;空间回收(vacuum)归周期清理独占,内联只做 `wal_checkpoint(PASSIVE)` |
+| 内联工作有界性 | 每个非空 flush 至多 `ceil(wrote_records / CLEANUP_BATCH_SIZE)` 个删除批次(每批 ≤ 1000),不做 vacuum | 删除工作量与本批写入量同阶;即使 `batch_size > 1000` 也在每次 flush 后收敛到上限;空间回收(vacuum)归周期清理独占,内联只做 `wal_checkpoint(PASSIVE)` |
+| record id 单调性 | 用既有 `meta` 表记录 `last_record_id`,显式分配 `records.id` | 等价于应用层的 `AUTOINCREMENT` 高水位:count-based eviction / expiry / clear 删除当前 max id 后不再复用 id;不改表结构、不 bump `SCHEMA_VERSION` |
+| tail 中已 evicted 的详情 | `load_record_detail` 在 SQLite miss 时回退到 per-tag in-memory tail | live/SSE/`stream?tail=n` 可见的 `RecordDetail` 必须仍可打开;SQLite 仍是持久化真源 |
 | `days = 0` | 不支持(维持最小 1 校验) | `retention_size: 1` 可表达该语义;两个零值语义重叠徒增文档与校验复杂度 |
 | 字节上限 | 不做 | issue 明确是条目数;`CleanupPolicy` 结构已为未来 `retention_bytes` 预留扩展位 |
-| schema | 无变更(`SCHEMA_VERSION` 仍 v2) | 纯运行时策略,不需要持久化状态 |
+| schema | 表结构无变更(`SCHEMA_VERSION` 仍 v2) | `meta` 是既有 key/value 表,新增 `last_record_id` 行属持久化数据,不新增列/表/索引 |
 
-**与 storage-budget 设计的决策差异**:该设计曾否决「每次 flush 后做上限检查」,理由是回收成本进写路径、违背"上限在清理周期生效"的软上限语义。本设计反转该决策,依据是需求差异:storage-budget 面向通用容量治理(允许短暂超限),issue #446 面向 flash 设备的**硬预算**(1 小时窗口的写入量本身就是问题)。成本上,内联检查只是 writer 线程上的一次 `SELECT COUNT(*)`(启用限制时表必然很小,微秒级),删除与写入的磁盘操作量与软上限方案相当。
+**与 storage-budget 设计的决策差异**:该设计曾否决「每次 flush 后做上限检查」,理由是回收成本进写路径、违背"上限在清理周期生效"的软上限语义。本设计反转该决策,依据是需求差异:storage-budget 面向通用容量治理(允许短暂超限),issue #446 面向 flash 设备的**硬预算**(1 小时窗口的写入量本身就是问题)。成本上,内联检查是 writer 线程上的一次 `SELECT COUNT(*)`(启用限制时表被收敛到 `retention_size` 附近)加与写入条数同阶的删除批次;删除与写入的磁盘操作量与软上限方案相当。
 
 **被拒方案**
 
@@ -105,14 +107,28 @@ checkpoint → 记录 before →
 ### 4.4 writer 线程内联强制(`enforce_size_limit`)
 
 - 挂钩点:`flush_pending_coordinated` 末尾,**仅在实际写入记录的 flush 后执行**(空 flush / 空闲 Timeout 跳过——条数只会因写入增长;启动时已超限的库由首条到达的写入或周期清理收敛,无语义缺口)。覆盖 Insert 批满 / 非空 Timeout / Disconnected / 测试 Flush 路径;coord 的 read/write 守卫分块作用域,flush 守卫先释放再取 `write_access`,无死锁。
-- 流程:`COUNT(*)` → `excess = retained - max_records` → 超限则取 `write_access`(与共享文件上其他 recorder 的维护互斥,语义对齐 Cleanup 命令路径)→ `delete_batch(Oldest(excess))`(内部限幅单批)→ `PRAGMA wal_checkpoint(PASSIVE)`(忽略结果;PASSIVE 对并发 reader 无阻塞)。
+- 先做一次 `COUNT(*)`:无超额直接返回,**不取写锁**;有超额才获取 `write_access`(与共享文件上其他 recorder 的维护互斥,语义对齐 Cleanup 命令路径)。
+- 每批写入的实际条数 `wrote_records` 从 `flush_pending_coordinated` 传入;最多执行 `max_batches = wrote_records.div_ceil(CLEANUP_BATCH_SIZE)` 个删除批次。每轮重算 `excess = retained - max_records` → `delete_batch(Oldest(excess))`(内部限幅单批 1000)→ `excess == 0` 或删除无进展时提前退出。有删除才做 `PRAGMA wal_checkpoint(PASSIVE)`(忽略结果;PASSIVE 对并发 reader 无阻塞)。
 - 失败仅 `warn!`,不中断 writer 循环(与周期清理「失败只告警」容错语义一致)。
-- `retention_size` 为 `None` 时零开销(无查询)。
-- 稳态行为:每个 flush 批新增 k 条、删除约 k 条,磁盘稳定在 ≈ `retention_size` 条;首次在大库上启用时,文件收缩仍需等待周期清理的空间回收(≤ 1 个 `cleanup_interval_hours`,文档明示)。
+- `retention_size` 为 `None` 时零开销(无查询);空 flush 也零开销。
+- 稳态行为:每个 flush 批新增 k 条、最多删除 `ceil(k/1000)` 批(≤ 约 k 条),即使 `batch_size > 1000` 也在每次写入后收敛到 `retention_size`,不再把超额留到周期清理。首次在大库上启用时,文件收缩仍需等待周期清理的空间回收(≤ 1 个 `cleanup_interval_hours`,文档明示)。
 
 ### 4.5 可观测性
 
 `log_space_reclaim` 增加 `deleted_expired` / `deleted_overflow` 字段(periodic 路径拆分上报;manual 路径填 0),便于受限设备上确认哪个阈值在生效。
+
+### 4.6 record id 单调性(`persistence.rs`)
+
+- `records.id INTEGER PRIMARY KEY`,无 `AUTOINCREMENT`;原实现由 SQLite 默认 `max(rowid)+1` 分配,count-based eviction / expiry / clear 删除当前最大 id 后会复用该 id。
+- `meta` 是既有 key/value 表(每 tag 一份);新增持久化 key `last_record_id`,保存该 tag 历史最高已分配 id(value 为十进制文本)。
+- `insert_batch` 在同一事务内取 `max(meta.last_record_id, MAX(records.id))`(后者兼容旧表 / key 缺失 / key 偏低),每条记录 `checked_add(1)` 显式写入 `records.id`,并在同事务 upsert `last_record_id`;失败回滚,已 committed 的 id 不回退复用。实现等价于应用层的 `AUTOINCREMENT` 高水位语义,但不改表结构、不依赖 `sqlite_sequence`,且仅保证进程内 per-tag 单 writer 的并发边界。
+- `memory_tail` / SSE / `/records/{id}` 使用返回的同一 id。
+
+### 4.7 已 evicted 行的详情回退(`store.rs::load_record_detail`)
+
+- `GET /records/{id}` 仍优先查 SQLite;SQLite miss 时,按 id 从该 recorder 的 in-memory tail(`VecDeque<RecordDetail>`)查找并克隆完整详情(tail 由 writer 在 commit 后填入,含 `steps`)。
+- 这使 `retention_size: 1` + 默认 `memory_tail: 1024` 下,已 evicted 但仍 live/replayed 可见的行可正常打开;不需要前端从 SSE payload 分支取详情。
+- `ClearHistory` 清空 tail 后不再回退;id 单调保证 evicted id 不会指向另一条请求。
 
 ## 5. 行为矩阵
 
@@ -120,13 +136,15 @@ checkpoint → 记录 before →
 |---|---|
 | 未配置 `retention_size` | 与现状逐字节一致,writer 零新增开销 |
 | `retention_size: 1` | 磁盘仅保留最新 1 条 + 当前 flush 批滚动窗口;近似"仅内存 tail"用法 |
-| 超额 > 单批上限(大库首启用) | 内联每次 flush 删一批,后续 flush 逐批收敛;周期清理兜底 |
+| 超额 > 单批上限(大库首启用) | 内联每 flush 最多 `ceil(wrote_records / 1000)` 批;稳态每次写入后即收敛,大库历史超额的完全收敛与空间回收仍由周期清理兜底 |
+| `batch_size > 1000` | 每批写入 2048 条时执行 3 个有界删除批次,不会把 1048 / 2096 条残留留给周期清理 |
 | 时间与条数同时超限 | 先按时间过期,再按 COUNT 重算剩余超额裁剪;字典回收 `NOT EXISTS` 幂等 |
-| `created_at_ms` 并列 | 排序键 `created_at_ms, id` 与现状相同,删除顺序确定 |
-| 多 recorder 共享文件 | 表按 tag 隔离,限额逐 recorder 生效;`write_access` 互斥维护操作 |
+| `created_at_ms` 并列 / 完成顺序倒置 | 排序键 `created_at_ms, id` 不变;id 按写入顺序单调,后启动先完成的 query 可取小 id,但 id 不复用 |
+| count-based eviction 删掉当前 max id | `meta.last_record_id` 保留高水位,下一条记录分配新 id,不再复用已 evicted id |
+| 多 recorder 共享文件 | 表按 tag 隔离,限额与 id 高水位逐 recorder 生效;`write_access` 互斥维护操作 |
 | 清理期间队列满 | 沿用 Cleanup 命令排队语义,不受影响(既有测试覆盖) |
-| `memory_tail` | 与磁盘阈值完全独立,tail 可含已从磁盘删除的记录(既有语义) |
-| 统计/历史 API | 只覆盖磁盘上的记录;小上限下统计价值下降,属预期(受限设备以实时流为主) |
+| `memory_tail` | 与磁盘阈值完全独立,tail 可含已从磁盘删除的记录;这些行仍可通过 SSE/`stream?tail=n` 与 `/records/{id}` 查看详情 |
+| 统计/历史 API | 只覆盖磁盘上的记录;小上限下统计价值下降,属预期(受限设备以实时流为主);详情 API 对 tail 中已 evicted 行有回退 |
 
 ## 6. 测试计划(已落地)
 
@@ -136,15 +154,18 @@ checkpoint → 记录 before →
   - `size_and_time_thresholds_combine_in_one_cleanup_pass`:双阈值组合,`deleted_expired`/`deleted_overflow` 拆分正确。
 - `tests.rs`:
   - `test_query_recorder_retention_size_enforced_after_flush`:writer 线程集成——30 条入库后 flush 即收敛到 10 条、最旧记录先被删、`memory_tail` 不受影响(30 条全保留);
-  - `test_resolve_config_rejects_zero_retention_size`:配置校验。
-- 全量门禁:`cargo test --lib` 1310 通过;`fmt --check`、`clippy -D warnings` 通过;webui vitest 273 通过、typecheck/lint 通过。
+  - `test_resolve_config_rejects_zero_retention_size`:配置校验;
+  - `test_query_recorder_retention_size_keeps_pace_with_large_batch`:`batch_size=2048` 连续两次满 flush 后 SQLite 都保持 10 条(评审后修复 `cbf66fb2`);
+  - `test_query_recorder_tail_detail_fallback_after_retention_eviction`:完成顺序倒置 + `retention_size=1` 下,被 evicted 的 id 2 不在 SQLite 但 `/records/2` 详情可从 tail 返回(评审后修复 `12c8286e`)。
+- `v2_tests.rs` 另含 `count_eviction_never_reuses_record_ids`:完成顺序倒置 + count eviction 删除当前 max id 后,下一条记录拿新 id(评审后修复 `e1a99d80`)。
+- 全量门禁(最终态):`cargo test -- --test-threads=1` → lib 1313 + feature_gating 5 + plugin_integration 116 通过;`fmt --check`、`clippy -D warnings` 通过;webui vitest 273 通过、typecheck/lint 通过。并行 `cargo test` 在负载下偶见与本特性无关的既有 flake(单跑均通过)。
 
 ## 7. 文档与 WebUI 同步(已落地)
 
 - `webui/lib/plugin-definitions/executor.ts`:新增 `retention_size` 字段(number,非必填,无 default,`example: "1000"`);i18n 覆盖审计要求 example 也有 locale 条目,en/zh 均补齐。
 - `webui/components/plugins/kinds/query-recorder.tsx`:详情页 `summaryItems` 在"保留天数"旁新增"保留条数"项;**缺省渲染独立的"不限制/No limit"占位**而非 `common.defaultValue`——缺省语义是"无上限",不是运行时默认值(初版同步遗漏该组件,review 指出后补齐,提交 `8cd6c86b`)。
 - `webui/lib/plugin-definitions/docs.ts` + `webui/lib/i18n/locales/{zh-CN,en-US}/{docs,plugin-defined}.ts`:字段说明串。
-- `website/docs/plugin-reference/executor/observability.mdx`(中)与英文 i18n 副本:配置示例、`#### retention_size` 小节、行为说明(生效时机、大库收缩等待、写入放大)。
+- `website/docs/plugin-reference/executor/observability.mdx`(中)与英文 i18n 副本:配置示例、`#### retention_size` 小节、行为说明(生效时机、大库收缩等待、写入放大);评审后更正生效时机:按实际写入条数执行足够的有界删除批次,即使 `batch_size > 1000` 也在每次写入后收敛。
 - `website/docs/scenarios.md`(中)与英文副本:recorder 示例补充 `retention_size: 1000`。
 - `README*.md`、`config*.yaml`、`build_info.rs` 不涉及(无默认值变化、无新 feature、示例文件未含 query_recorder)。
 
@@ -152,9 +173,11 @@ checkpoint → 记录 before →
 
 - **写入放大**:稳态下删除与写入的磁盘操作量相当(环形缓冲固有代价),与阈值粒度无关;持续高流量仍产生稳定写入。真正的零写入需要"内存-only"模式(§2 被拒,独立特性)。文档明示。
 - **软硬上界语义**:本设计上界是精确的(条数),但文件体积还会包含页开销/字典/WAL,`retention_size` 不是字节预算——与 storage-budget 设计的 `max_database_bytes` 互补,后者属后续特性。
-- **内联删除的互斥窗口**:每次超限 flush 持 `write_access` 一个删除批次的事务时长,可能短暂延迟共享文件上其他 recorder 的维护;批次有界,影响可控。
+- **内联删除的互斥窗口**:每次超限 flush 持 `write_access` 最多 `ceil(wrote_records / 1000)` 个删除批次的事务时长,可能短暂延迟共享文件上其他 recorder 的维护;批次数与写入量同阶,影响可控。
 - **PASSIVE checkpoint 依赖**:内联路径用 `execute_batch("PRAGMA wal_checkpoint(PASSIVE)")` 并忽略结果;rusqlite 未启用 `extra_check`,返回行的 PRAGMA 不会报错,WAL 由周期清理的 TRUNCATE 兜底。
 - **类型边界**:`excess_records` 对 COUNT 负值/超 usize 做饱和钳制;`retention_size: u64::MAX` 等极端值经钳制后语义退化为"不裁剪",安全。
+- **id 高水位的并发边界**:`meta.last_record_id` 是 per-tag 持久化状态,`checked_add(1)` 显式赋值保证 no reuse;进程内多 recorder 共享文件按 tag 隔离,由 `DatabaseCoordinator` 串行化。**同 tag 跨进程同时写**不在保证范围内(需要 SQLite `AUTOINCREMENT` migration 或外部 id allocator),与既有 `DatabaseCoordinator` 的进程内边界一致。
+- **tail 详情回退**:`load_record_detail` 仅在 SQLite miss 时按 id 克隆 tail 中的完整 `RecordDetail`;`ClearHistory` 清 tail 后不再可查。tail 行本已通过 SSE/`stream?tail=n` 发出,回退只恢复其可检查性,不改变列表/统计(仍只覆盖 SQLite 行)。
 
 ## 9. 实施拆分(已执行)
 
@@ -162,11 +185,18 @@ checkpoint → 记录 before →
 
 1. `90ae9ef2` Merge branch 'fix/v1.8.0-fmt' —— 合入既有 nightly rustfmt 漂移修复(`4abc93db`,与特性无关,保持 fmt 门禁绿色);
 2. `6f814963` `feat(query-recorder): support retention_size record-count limit` —— Rust 全部:配置、`CleanupPolicy`/`CleanupScope`、内联强制、周期任务、测试;
-3. `80498d8d` `docs(query-recorder): document retention_size in webui and website` —— WebUI 定义、locale、网站文档(中英)。
+3. `80498d8d` `docs(query-recorder): document retention_size in webui and website` —— WebUI 定义、locale、网站文档(中英);
+4. `e154dc81` `perf(query-recorder): skip size-limit check on empty flushes` —— 空 flush 零 COUNT;
+5. `8cd6c86b` `feat(query-recorder): show retention_size in plugin detail summary` —— WebUI 摘要补"保留条数";
+6. `8dbab8b7` / `147228fb` —— 收敛措辞澄清 + tmpfs 建议;
+7. `e1a99d80` `fix(query-recorder): preserve unique record ids across eviction` —— `meta.last_record_id` + 显式 id,消除 count-based eviction 下的 id 复用;
+8. `12c8286e` `fix(query-recorder): resolve details for tail-retained records` —— `load_record_detail` 的 in-memory tail fallback;
+9. `cbf66fb2` `fix(query-recorder): enforce retention cap for large batches` —— 内联删除改为按写入条数执行多个有界批次,并同步中英文档。
 
-请求热路径声明:`DnsContext` 路径零改动,`enqueue` 逻辑不变;全部新增逻辑位于后台 writer 线程与周期任务。
+请求热路径声明:`DnsContext` 路径零改动,`enqueue` 逻辑不变;全部新增逻辑位于后台 writer 线程、周期任务与读取侧 detail fallback。
 
 ## 10. 回退
 
-- 删除配置中的 `retention_size` 即回到现状;无 schema 变更、无持久化格式变化,无需数据迁移;
-- 周期清理与手动清空路径的行为在 `retention_size` 缺省时与基线逐字节一致,回退无残留状态。
+- 删除配置中的 `retention_size` 即回到现状;无表结构变更、无需数据迁移;
+- `meta.last_record_id` 是兼容性的持久化数据:后续写入仍显式递增 id,即使移除配置也不会恢复 SQLite 默认 `max(rowid)+1`;若需彻底回到基线 id 编号,需另行清理该 key(非本设计回退步骤);
+- 周期清理与手动清空路径的行为在 `retention_size` 缺省时与基线逐字节一致;tail fallback 仅在 SQLite miss 时生效,不影响有行时的结果。

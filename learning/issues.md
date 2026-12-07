@@ -13,6 +13,9 @@
 | ISSUE-003 | dynamic_domain_set 测试并行运行时全局 API 路由竞争 | 中 | 待处理 |
 | ISSUE-004 | 集成测试并行运行时挂起（过时失败用例泄漏运行时所致） | 中 | 已定位并修复（随 PR-1 `7e9f7d13`） |
 | ISSUE-005 | `task_center_restarts_scheduler_after_runtime_replacement` 偶发 Unavailable 导致 CI 失败 | 低 | 待处理（既有 flake，与 forward 改动无关） |
+| ISSUE-006 | count-based eviction 后 `records.id` 被复用 | 中 | 已修复（`e1a99d80`，`feat/query-recorder-retention-size`） |
+| ISSUE-007 | 已驱逐但仍在 tail/SSE 可见的记录详情 404 | 中 | 已修复（`12c8286e`） |
+| ISSUE-008 | `batch_size > 1000` 时 `retention_size` 超额增长 | 中 | 已修复（`cbf66fb2`） |
 
 ---
 
@@ -409,3 +412,82 @@ test result: FAILED. 799 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
 - 相关代码：`src/infra/task.rs`（`ManagedTaskHandle::trigger`、`started_run_id`、该测试用例）、`.github/workflows/rust-ci.yml`（`test-bundles` job，minimal / standard）。
 - 发现于：PR「forward 丢弃虚假地址应答（issue #441）」的 CI。
 - 与 ISSUE-003 / ISSUE-004 无关（分别为全局 API 路由竞争与过时失败用例泄漏运行时）。
+
+---
+
+## ISSUE-006 count-based eviction 后 `records.id` 被复用
+
+**级别**：中（不影响 DNS 请求路径，但破坏 SSE/WebUI 的 id 语义与详情定位）
+**发现方式**：`feat/query-recorder-retention-size` 评审；`retention_size: 1` 场景推演
+**状态**：已修复（`e1a99d80`），保留条目作为 review 历史
+
+### 1. 现象
+
+`records.id INTEGER PRIMARY KEY` 无 `AUTOINCREMENT`，`insert_batch` 原先省略 id，SQLite 分配 `max(rowid)+1`。若后启动的 query 先完成拿 id 1（`created_at_ms=2`），先启动的慢 query 后完成拿 id 2（`created_at_ms=1`），count-based eviction 按 `created_at_ms,id` 保留 id 1、删掉 id 2；此时 `max(rowid)=1`，下一条记录又分配 id 2。
+
+### 2. 证据
+
+- 旧 `RecordDetail`（id 2）仍在 `memory_tail` 与 SSE 流中，WebUI 按 id 去重会把两条不同 query 折叠；
+- `GET /records/2` 在 id 2 被复用后返回另一条请求，与屏幕上 displayed row 不一致；
+- 问题不依赖 `retention_size`：expiry / clear / 手工删除当前 max id 都会触发，只是 count eviction 最易构造。
+
+### 3. 覆盖与影响
+
+id 空间破坏发生在后台 writer，不影响请求延迟；影响调试/检查的准确性。修复前缺少针对性用例。
+
+### 4. 复现
+
+按上述完成顺序插入两条记录，触发 `CleanupScope::Oldest(1)` 后再次插入；观察第三条记录 id。
+
+### 5. 修复与状态
+
+`persistence.rs::insert_batch` 用既有 `meta` 表持久化 `last_record_id`，显式 `checked_add(1)` 写入 `records.id`，同事务 upsert 高水位；`MAX(records.id)` 仅作旧表兜底。等价于应用层 `AUTOINCREMENT`，不改表结构、不 bump `SCHEMA_VERSION`。回归用例 `count_eviction_never_reuses_record_ids`。已修复。
+
+---
+
+## ISSUE-007 已驱逐但仍在 tail/SSE 可见的记录详情 404
+
+**级别**：中（`retention_size: 1` 推荐的"内存 tail 调试模式"下无法检查点击的行）
+**发现方式**：ISSUE-006 修复后评审下游表现
+**状态**：已修复（`12c8286e`）
+
+### 1. 现象
+
+`retention_size: 1` + 默认 `memory_tail: 1024` 时，内联 enforcement 删除 SQLite 行，但完整 `RecordDetail` 仍在内存 tail 与 `stream?tail=n` 回放中。`query-recorder.tsx::openDetail` 调用 `fetchQueryRecordDetail`，`load_record_detail` 只查 SQLite，返回 404。
+
+### 2. 证据
+
+- SSE 帧与 tail replay 来自同一 `VecDeque<RecordDetail>`，含 `steps`，payload 完整；
+- 点击这些行的详情请求命中 `RecordDetailHandler`，SQLite miss 后返回 `record_not_found`。
+
+### 3. 影响
+
+仅限"看得到但打不开"的调试体验；列表/统计只覆盖持久化行属预期。
+
+### 4. 修复与状态
+
+`load_record_detail` 在 SQLite miss 时回退到 per-tag in-memory tail，按 id（newest 优先）克隆完整详情；SQLite 有行时仍以 DB 为真源。`ClearHistory` 清 tail 后不再回退，ISSUE-006 的单调 id 保证 id 不指向其他请求。未改前端。回归用例 `test_query_recorder_tail_detail_fallback_after_retention_eviction`。已修复。
+
+---
+
+## ISSUE-008 `batch_size > 1000` 时 `retention_size` 超额增长
+
+**级别**：中（使配置上限在大 write batch 下短期失效）
+**发现方式**：`feat/query-recorder-retention-size` 评审，`resolve_config` 接受 `batch_size > CLEANUP_BATCH_SIZE`
+**状态**：已修复（`cbf66fb2`），中英文档同步
+
+### 1. 现象
+
+`CleanupScope::Oldest` 内部 clamp 到 `CLEANUP_BATCH_SIZE = 1000`，而 `enforce_size_limit` 每次 flush 只调用一次删除。`batch_size: 2048`、`retention_size: 10` 时，第一次 flush 后留 1048 条，第二次后 2096 条；超额增长直到周期清理。
+
+### 2. 影响
+
+"与流量速率无关的硬上界"承诺在大 batch 配置下不成立；受限设备的磁盘峰值不可控。
+
+### 3. 复现
+
+配置 `batch_size: 2048`、`retention_size: 10`，连续两次满 flush 后查询 `COUNT(*)`。
+
+### 4. 修复与状态
+
+`flush_pending_coordinated` 传入本批实际写入条数；`enforce_size_limit` 最多执行 `ceil(wrote_records / 1000)` 个有界删除批次，每轮重算 excess，有删除才做 PASSIVE checkpoint。批次数与写入量同阶，无超额时不取写锁。回归用例 `test_query_recorder_retention_size_keeps_pace_with_large_batch`。website zh/en 生效时机说明同步更正。已修复。

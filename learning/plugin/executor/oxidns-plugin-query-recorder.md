@@ -3,6 +3,7 @@
 > 分析基线：main v1.7.1（`ad2046d3`）· 2026-11-22。
 > 代码位置：`src/plugin/executor/query_recorder/`，执行路径采集依赖 `src/core/context.rs` 的 `ExecutionPath` 与 sequence 链的 `_sequence-step-recording` 埋点。
 > 本文只描述 main 实际行为，行号均指源码文件。
+> 附：`feat/query-recorder-retention-size` 分支在本文基线之上新增的 `retention_size`、id 高水位、tail 详情回退与大批次收敛，集中记于第 14 节，不改写上面的 main 基线分析。
 
 ## 1. 插件定位
 
@@ -393,3 +394,66 @@ flowchart TD
 5. **空间安全是显式契约**：WAL 峰值观测、分批 checkpoint、incremental_vacuum 分批、进度/freelist 校验、旧库迁移验证——回收失败宁可报错也不留下「看起来成功」的假象。
 6. **读侧资源可控**：`reader_concurrency` 信号量 + 每查询轻量连接 + `query_only`，防止仪表盘并发把内存吃穿；非法参数先于信号量拒绝。
 7. **执行路径按子树切片**：`step_start_index` 让每个 recorder 只归属自己子树的事件，多 recorder 场景下 trace 互不污染；同链路重复流量在字典表中只存一份。
+
+---
+
+## 14. 附录:`feat/query-recorder-retention-size` 分支差异
+
+> 本节记录分支相对上面 main v1.7.1 基线的增量,属学习材料;行为契约以代码、配置与测试为准。设计论证见 `pr-doc/design/design-query-recorder-retention-size.md`,PR 说明见 `pr-doc/pr-body/pr-body-query-recorder-retention-size.md`。
+
+### 14.1 新增配置 `retention_size`
+
+`QueryRecorderConfig` / `ResolvedRecorderConfig` 新增 `Option<u64>`;缺省 `None` = 不限制,`Some(0)` 启动报错。per-tag 生效,与 `retention_days` 构成双阈值,任一达到即触发清理。WebUI 表单、locale、website 中英文档均同步;无默认值变化,`SCHEMA_VERSION` 仍 v2。
+
+### 14.2 内联强制从「一批」到「按写入量分批」
+
+`enforce_size_limit` 仍挂在 `flush_pending_coordinated` 末尾且仅非空 flush 触发。原始实现每次只调用一次 `delete_batch(Oldest(excess))`,而 `Oldest` 内部 clamp 到 `CLEANUP_BATCH_SIZE = 1000`,导致 `batch_size: 2048` 时每次净留 1048 条、两次后 2096 条——超额增长到周期清理才收敛。
+
+最终实现把本批实际写入条数 `wrote_records` 传入 enforcement,最多执行 `wrote_records.div_ceil(CLEANUP_BATCH_SIZE)` 个删除批次:
+
+```text
+COUNT(*) 无超额 → 直接返回(不取写锁)
+有超额 → write_access → loop(最多 ceil(wrote_records / 1000) 轮)
+            COUNT(*) → excess → delete_batch(Oldest(excess)) // 单批 ≤ 1000
+            excess == 0 或删除无进展 → break
+        有删除 → wal_checkpoint(PASSIVE)
+```
+
+批次数与写入量同阶,`batch_size > 1000` 也在每次写入后收敛到 `retention_size`;空间回收仍由周期清理独占。评审提交 `cbf66fb2`,回归用例 `test_query_recorder_retention_size_keeps_pace_with_large_batch`。
+
+### 14.3 record id 单调:应用层 `AUTOINCREMENT` 语义
+
+第 6 节的 `records.id INTEGER PRIMARY KEY` 在 base 上由 SQLite 默认 `max(rowid)+1` 分配。count-based eviction 可能删掉当前最大 id(例如后启动先完成的 query 取 id 1、先启动慢完成的取 id 2 但 `created_at_ms` 更早,eviction 保留 id 1、删掉 id 2),此后 `max(rowid)` 回落到 1,下一条 query 又拿 id 2。旧 `RecordDetail` 仍在 memory tail / SSE / WebUI 按 id 去重中,`/records/2` 会指向不同请求。
+
+修复不改表结构:复用每 tag 已有的 `meta` key/value 表,持久化 key `last_record_id`
+
+```text
+last_assigned_id = max( meta.last_record_id(解析失败视为 0), MAX(records.id) )
+record_id        = last_assigned_id.checked_add(1)      // 显式 INSERT INTO records(..., id)
+meta.last_record_id = 新高水位                           // 同事务 upsert
+```
+
+- 与 record inserts、trace/question dictionary 写在同一事务;失败回滚,已 committed id 不复用。
+- 旧表没有该 key 时用 `MAX(records.id)` 起步,无需迁移;历史已发生过的复用无法追回,此后不再复用。
+- `ClearHistory` / expiry / eviction 都不回退高水位;进程重启从 `meta` 恢复。
+- 等价 `AUTOINCREMENT` 的 no-reuse 保证,但不依赖 `sqlite_sequence`,仅保证进程内 per-tag 单 writer 边界;同 tag 跨进程并发不在保证内。
+
+评审提交 `e1a99d80`,回归用例 `count_eviction_never_reuses_record_ids`。
+
+### 14.4 已驱逐行的详情回退
+
+第 9 节 `/records/{id}` 在 base 上只查 SQLite。`retention_size: 1` + 默认 `memory_tail: 1024` 时,被内联删除的行仍在 memory tail 与 SSE/`stream?tail=n` 中可见,但点击返回 404——第 9.1 节所述的 tail 与 stream 同源在此处产生「看得到却打不开」的缺口。
+
+修复在 `load_record_detail`:SQLite 有行时仍以 DB 为真源;SQLite miss 时按 id 在该 recorder 的 `VecDeque<RecordDetail>` 中从 newest 向 oldest 查找并克隆完整详情(含 steps)。因此不需要前端从 SSE payload 分支取详情,任何 API 客户端都能查看 live/replayed 行。`ClearHistory` 清空 tail 后不再回退;14.3 的单调 id 保证回退 id 不会指向另一请求。
+
+评审提交 `12c8286e`,回归用例 `test_query_recorder_tail_detail_fallback_after_retention_eviction`。
+
+### 14.5 分支行为速查
+
+| 场景 | base(main v1.7.1) | 分支 |
+|---|---|---|
+| 持久化条数上限 | 仅 `retention_days` + 周期清理 | `retention_size` 双阈值 + writer 内联 + 周期兜底 |
+| `batch_size=2048` + `retention_size=10` | 无条数上限 | 每次满 flush 后仍为 10 条(3 个有界删除批次) |
+| count eviction 删除当前 max id | 下一条复用该 id | `meta.last_record_id` 单调,id 不复用 |
+| 点击 SSE/tail 中已驱逐的行 | 404 | `/records/{id}` 回退到 in-memory tail,返回完整 `RecordDetail` |
+| 表结构 / schema revision | v2 六表族 | 不变;仅 `meta` 多一个 key |
