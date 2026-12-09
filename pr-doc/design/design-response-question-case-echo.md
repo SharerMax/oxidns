@@ -1,9 +1,9 @@
 # 设计:响应回显当前请求的 question 大小写
 
-状态:已实现,PR 分支 `fix/response-question-case-echo`(提交 `9e009eee`,基于 `origin/v1.8.0` @ `31a011af`,由原实现 `31240490` cherry-pick 得到并已强推替换旧 4 提交版本);别名分支 `fix/response-question-case-echo-v180` 指向同一提交
+状态:已实现,PR 分支 `fix/response-question-case-echo`(`464ee706`,相对 `origin/v1.8.0` @ `1f857410` 领先 5 个提交,含合并提交 `5259e446`);原实现 `31240490` 基于 `origin/main` @ `b8d30262`,已 cherry-pick 到 v1.8.0 基线
 需求来源:代码审查自查(forward/cache 路径的响应 question 未回显客户端原始大小写)
-基线:`origin/main` @ `b8d30262`(v1.7.1 之后)
-范围:`src/plugin/server/request.rs`、`src/plugin/test_utils.rs`、`crates/proto/src/name.rs`(测试)、`src/plugin/executor/cache/mod.rs`(测试)
+基线:`origin/v1.8.0` @ `1f857410`(原实现起于 `origin/main` @ `b8d30262`)
+范围:`src/plugin/server/request.rs`、`src/core/context.rs`(移除 server 专用快照)、`src/plugin/test_utils.rs`、`crates/proto/src/name.rs`(测试)、`src/plugin/executor/cache/mod.rs`(测试)
 取代:无(首版)
 
 ## 0. 背景与诉求
@@ -39,7 +39,8 @@
 | 决策点 | 结论 | 理由 |
 |---|---|---|
 | 修复位置 | `RequestHandle::finalize_response`(server 出站唯一收口) | 所有传输与 executor 路径都经过它;一次修复覆盖全部来源 |
-| 修复方式 | 按索引把响应 question 的 `Name` 替换为请求的 `Name` 句柄 | `Name` 是 `Arc<NameInner>`,克隆只加引用计数,无字节拷贝/分配 |
+| 快照位置 | `handle_request` 局部变量 `ClientQuerySnapshot` | `context.request` 是插件可变面;入站字段只服务 server 响应构造,局部变量不污染 `DnsContext` 与子查询语义 |
+| 修复方式 | 按索引把响应 question 的 `Name` 替换为快照 question 的 `Name` 句柄 | `Name` 是 `Arc<NameInner>`,克隆只加引用计数,无字节拷贝/分配 |
 | 数量不一致 | 用请求的 question 区重建响应 question 区 | 上游可能完全省略 question;重建比逐条补洞简单且无歧义 |
 | 名称语义不同 | 不覆盖,仅当 name 大小写等价且 qtype/qclass 相同时对齐 | 语义不同的 question 属于上游/插件异常,应保留证据交由既有校验处理 |
 | 缓存层是否改动 | 不改存储、不改 key、不改命中路径 | 存储时的拼写无法预知后续查询;出站回显是唯一正确层次 |
@@ -62,6 +63,10 @@
 - *无条件用请求 question 覆盖响应*:会掩盖上游/插件的语义性 question 错误,
   也违背"只修大小写"的最小职责。
 - *增加配置项*:没有合理的关闭场景。
+- *把快照存进 `DnsContext`*:曾按此实现(`4015ef2f`/`2e399646`),但让 core context
+  承担 server 专用状态,并需要 `copy_for_subquery` 复制快照、
+  `apply_subquery_result` 刻意不回写快照的额外约定;改为 `handle_request` 局部
+  捕获后,这些语义从 context 中消失,快照生命周期与单次响应处理一致。
 
 ## 2. 配置契约
 
@@ -83,34 +88,43 @@
 
 ### 3.2 出站收口(`src/plugin/server/request.rs`)
 
-`finalize_response`(`request.rs:171`)在所有响应构建完成后、写入 socket 之前
-调用新增的 `restore_question_echo`(`request.rs:193`):
+`handle_request` 在 `msg` 移入 `DnsContext::new` 之前,用
+`ClientQuerySnapshot::capture(&msg)` 在局部变量 `client_query` 中冻结客户端入站
+状态: id、opcode、RD/CD、EDNS DO 位与 question 段。单 question 走内联
+`ClientQuestions::Single(Question)`,`Question::clone` 只增加 `Name` 的 `Arc`
+引用计数,不分配;仅 QDCOUNT>1 才退化为 `Vec`。
+
+`finalize_response(client_query, response)` 在所有响应构建完成后、写入 socket 之前
+执行 EDNS DO 位复制并调用 `restore_question_echo(client_query.questions(), response)`:
 
 ```rust
-fn restore_question_echo(request: &Message, response: &mut Message) {
-    let request_questions = request.questions();
+fn restore_question_echo(client_questions: &[Question], response: &mut Message) {
     let response_questions = response.questions_mut();
 
-    if response_questions.len() != request_questions.len() {
+    if response_questions.len() != client_questions.len() {
         response_questions.clear();
-        response_questions.extend(request_questions.iter().cloned());
+        response_questions.extend(client_questions.iter().cloned());
         return;
     }
 
-    for (response_question, request_question) in
-        response_questions.iter_mut().zip(request_questions)
+    for (response_question, client_question) in
+        response_questions.iter_mut().zip(client_questions)
     {
-        if response_question.name() == request_question.name()
-            && response_question.qtype() == request_question.qtype()
-            && response_question.qclass() == request_question.qclass()
+        if response_question.name() == client_question.name()
+            && response_question.qtype() == client_question.qtype()
+            && response_question.qclass() == client_question.qclass()
         {
-            response_question.set_name(request_question.name().clone());
+            response_question.set_name(client_question.name().clone());
         }
     }
 }
 ```
 
-- 常见路径(响应 question 与请求大小写等价)只做三次比较 + 一次 `Arc` 克隆,
+- `build_base_response` 同样以 `client_query` 原语重建 id/opcode/RD/CD/问题段:
+  这些响应(非 Query、BADVERS、Refused、ServFail、空响应)在 executor 失败或
+  拒绝入站时产生,若取可能被插件改写/替换的 `context.request`,客户端会因
+  ID 或问题区不匹配而丢包。
+- 常见路径(响应 question 与快照大小写等价)只做三次比较 + 一次 `Arc` 克隆,
   不分配、不加锁、不阻塞。
 - `questions_mut` 是 `Vec` 的可变借用,不会整体 clone。
 - 只有 question 数量不一致(上游省略 question 等异常)才 `clear` + `extend`,
@@ -118,8 +132,8 @@ fn restore_question_echo(request: &Message, response: &mut Message) {
 - `qtype`/`qclass` 一并比较,避免覆盖插件为特殊语义生成的异型 question;
   名称语义不同的 question 原样保留,交由 `classify_response`/上游探测的既有
   校验处理。
-- 该函数对已经是正确拼写的响应幂等,因此早退路径(非 Query opcode、BADVERS、
-  Refused)由 `Message::response` 生成后再次经过它也没有副作用。
+- 快照是局部变量,生命周期仅限一次请求处理;`DnsContext` 不持有 server 专用
+  状态,`copy_for_subquery`/`apply_subquery_result` 不再需要快照复制与不回写约定。
 
 ### 3.3 行为矩阵
 
@@ -131,7 +145,7 @@ fn restore_question_echo(request: &Message, response: &mut Message) {
 | 响应 question 名称语义不同 | 保持不变 |
 | 响应 question 的 qtype/qclass 不同 | 保持不变 |
 | 请求含多条 question | 按索引逐条对齐 |
-| 非 Query opcode / 非法 ingress | 响应本就由 `Message::response` 克隆请求 question,结果不变 |
+| 非 Query opcode / 非法 ingress | 响应头部与 question 由 `ClientQuerySnapshot` 重建,结果不变 |
 | 缓存命中 | 回显当次请求的大小写,而非入库时的拼写 |
 | UDP / TCP / DoT / DoH / DoQ | 共享 `handle_request`,统一生效 |
 
@@ -149,6 +163,8 @@ fn restore_question_echo(request: &Message, response: &mut Message) {
 
 ### 3.5 热路径与资源
 
+- 每请求一次定向快照捕获:6 个标量字段读取 + 一次 `Arc` 自增,单问题零堆分配。
+  早先的整 `Message` 克隆方案曾触发 hotpath 基准回归,改为定向捕获后回到基线。
 - 每响应一次开销为 O(question 数),实践中即常数 1:两个枚举/类比较 +
   一次 `Arc` 引用计数自增。
 - 无堆分配(异常数量不一致除外)、无锁、无 IO,不影响 upstream 池与连接复用。
@@ -160,27 +176,29 @@ fn restore_question_echo(request: &Message, response: &mut Message) {
 | 测试 | 位置 | 覆盖 |
 |---|---|---|
 | `name_equality_and_hash_ignore_ascii_case` | `crates/proto/src/name.rs` | `Name` 相等性与 `HashSet` 查找大小写不敏感 |
-| `test_handle_request_restores_request_question_case_from_upstream` | `src/plugin/server/request.rs` | 模拟上游返回小写 question,最终响应回显请求的 `WWW.Example.COM.` |
+| `test_handle_request_echoes_case_after_downstream_request_rewrite` | `src/plugin/server/request.rs` | 单个 fixture 同时覆盖下游 request 改写与上游小写 question,最终响应回显客户端原始大小写 |
 | `finalize_response_rebuilds_missing_question_section` | `src/plugin/server/request.rs` | 响应缺失 question 时按请求重建,并确认 RA 位 |
 | `cache_hit_restores_current_request_question_case` | `src/plugin/executor/cache/mod.rs` | 入库 question 为小写、本次请求为混合大小写时命中并回显本次拼写 |
 
 - 断言必须读取编码后的 wire 字节:`Name::to_fqdn`/`Display` 均折叠为小写,
   直接断言会得到假阴性。共享 helper `encoded_question_fqdn` 放在
   `src/plugin/test_utils.rs`,从报文第 12 字节起逐标签还原 qname。
-- 现有 server 集成测试(`tests/plugin_integration.rs`,合入 v1.8.0 后 116 项)覆盖 UDP/TCP
-  真实收发,未新增集成用例:本修复的输入输出已在 `handle_request` 单测中
+- 现有 server 集成测试(`tests/plugin_integration.rs`,合入最新 v1.8.0 后 117 项)覆盖
+  UDP/TCP 真实收发,未新增集成用例:本修复的输入输出已在 `handle_request` 单测中
   完整覆盖,集成层不引入额外分支。
 
-验证命令与结果:
+验证命令与结果(在 `464ee706` + 上游 v1.8.0 `1f857410` 合并后):
 
 ```text
-cargo test                                                   # 全绿,含 116 项集成测试
+cargo test                                                   # 1454 passed / 0 failed / 4 ignored
 cargo +nightly fmt --all -- --check                          # 通过
-cargo +nightly clippy --all-targets --all-features -- -D warnings  # 通过
+cargo check --all-targets                                    # 通过
 ```
 
-说明:合入上游 `v1.8.0`(含 #450 对 `dial.rs` 的修复)后,整仓 `clippy -D warnings`
-与 `fmt --check` 均通过;此前 `main` 上的 `clippy::needless_bool` 阻塞已消除。
+说明:上游 v1.8.0 已含 `dial.rs` clippy 修复(#450)、fmt 基线修正与 website
+`edns0opt` 目录修复(#459),此前 `main` 上的 `clippy::needless_bool` 阻塞已消除;
+合并后 `fmt --check`、`cargo check --all-targets` 与 `cargo test` 已验证通过,
+`clippy -D warnings` 在合并前的同一改动上通过,合并后以 CI 结果为准。
 
 ## 5. 同步面清单
 
@@ -208,7 +226,10 @@ cargo +nightly clippy --all-targets --all-features -- -D warnings  # 通过
 
 - 修复放在 server 出站层(`finalize_response`),而非 cache/forward/proto:
   单一收口,覆盖所有传输、所有 executor 与错误响应。
+- 客户端入站快照由 `handle_request` 局部变量 `ClientQuerySnapshot` 持有,不进入
+  `DnsContext`(`464ee706`);命名从 `OriginalQuery` 调整,强调"客户端发来的冻结视图"
+  而非完整原始请求。
 - 只对齐大小写差异;语义不同的 question 保留原样,避免掩盖真实错误。
 - 不增加配置开关、metrics 或 WebUI 表面。
 - 测试断言基于 wire 字节,而非小写化的 presentation。
-- 实现提交:`31240490 fix(server): echo the request's question case in responses`;以 v1.8.0 为基准的 PR 分支由同一补丁 cherry-pick 得到 `9e009eee`。
+- 实现提交:`31240490 fix(server): echo the request's question case in responses`;以 v1.8.0 为基准的 PR 分支由同一补丁 cherry-pick 得到 `9e009eee`,随后追加 `4015ef2f`、`2e399646`、`5259e446`(合并最新 v1.8.0)、`464ee706`。

@@ -1,5 +1,7 @@
 # PR:docs(website): list edns0opt in matcher overview catalogs
 
+> **状态:上游已合入。** 同一补丁 `1feba871` 已通过上游 PR #459 合入 `v1.8.0`;本分支/PR body 仅作历史记录,无需再开 PR。
+
 **目标分支**:svenshi/oxidns `v1.8.0`
 **来源分支**:SharerMax/oxidns `fix/website-edns0opt-overview`(1 个提交 `1feba871`,基于 `origin/v1.8.0` @ `31a011af`)
 **创建命令**:

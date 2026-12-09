@@ -1,6 +1,6 @@
 # PR:fix(server): echo the request's question case in responses
 
-> **状态:别名分支,已由 `fix/response-question-case-echo` 取代。** 该分支内容已强制推送到原分支名,请以 `pr-doc/pr-body/pr-body-response-question-case-echo.md` 为准开 PR。
+> **状态:别名分支,已由 `fix/response-question-case-echo` 取代。** 原单提交内容已强推到该分支名;正式分支随后又合入最新 `v1.8.0` 并把快照改为 `handle_request` 局部变量,请以 `pr-doc/pr-body/pr-body-response-question-case-echo.md` 为准。
 
 **目标分支**:svenshi/oxidns `v1.8.0`
 **来源分支**:SharerMax/oxidns `fix/response-question-case-echo-v180`(1 个提交 `9e009eee`,基于 `origin/v1.8.0` @ `31a011af`)
