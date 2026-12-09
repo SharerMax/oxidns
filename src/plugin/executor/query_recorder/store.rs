@@ -10,10 +10,11 @@ use std::sync::{Arc, Mutex};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use tokio::sync::broadcast;
+use tracing::warn;
 
 use super::backend::{
-    CleanupResult, ClearHistoryResult, DatabaseCoordinator, RecorderBackend, SpaceReclaimResult,
-    SpaceStats, WriterCommand, WriterThreadContext,
+    CleanupPolicy, CleanupResult, ClearHistoryResult, DatabaseCoordinator, RecorderBackend,
+    SpaceReclaimResult, SpaceStats, WriterCommand, WriterThreadContext,
 };
 #[cfg(test)]
 use super::model::StepJson;
@@ -62,11 +63,16 @@ pub(super) fn open_reader_database(path: &Path) -> rusqlite::Result<Connection> 
     // Reader connections back WebUI list/stat/detail endpoints. They should
     // not reserve a large per-connection cache or mmap window, because several
     // dashboard requests can run at once against a large recorder database.
+    //
+    // Keep the read-only contract, low memory footprint, and FK checks as
+    // defense-in-depth if a pooled reader connection is ever reused for writes.
+    // `query_only=ON` is the primary guard; `foreign_keys=ON` costs one pragma
+    // and prevents silent FK bypass in that future case. `journal_mode` and
+    // `synchronous` are dropped: WAL comes from the database header set by the
+    // writer at init, and a read-only connection never syncs writes.
     conn.execute_batch(
-        "PRAGMA journal_mode=WAL;
-         PRAGMA synchronous=NORMAL;
+        "PRAGMA query_only=ON;
          PRAGMA foreign_keys=ON;
-         PRAGMA query_only=ON;
          PRAGMA temp_store=FILE;
          PRAGMA cache_size=-4096;
          PRAGMA mmap_size=0;",
@@ -129,51 +135,28 @@ pub(super) fn run_writer_thread(
     rx: Receiver<WriterCommand>,
     mut conn: Connection,
 ) -> Result<()> {
-    let WriterThreadContext {
-        path,
-        tables,
-        stop_requested,
-        tail,
-        memory_tail,
-        broadcaster,
-        batch_size,
-        flush_interval,
-        database_coordinator,
-    } = context;
-
-    let mut pending = Vec::with_capacity(batch_size);
+    let mut pending = Vec::with_capacity(context.batch_size);
     loop {
-        match rx.recv_timeout(flush_interval) {
+        match rx.recv_timeout(context.flush_interval) {
             Ok(WriterCommand::Insert(record)) => {
                 pending.push(*record);
-                if pending.len() >= batch_size {
-                    flush_pending_coordinated(
-                        &mut conn,
-                        &tables,
-                        &mut pending,
-                        &tail,
-                        memory_tail,
-                        &broadcaster,
-                        &database_coordinator,
-                    )?;
+                if pending.len() >= context.batch_size {
+                    flush_pending_coordinated(&mut conn, &mut pending, &context)?;
                 }
             }
-            Ok(WriterCommand::Cleanup {
-                cutoff_ms,
-                reply_tx,
-            }) => {
+            Ok(WriterCommand::Cleanup { policy, reply_tx }) => {
                 let result = (|| {
                     let prepared = prepare_pending(&mut pending)?;
-                    let _access = database_coordinator.write_access()?;
+                    let _access = context.database_coordinator.write_access()?;
                     flush_prepared(
                         &mut conn,
-                        &tables,
+                        &context.tables,
                         prepared,
-                        &tail,
-                        memory_tail,
-                        &broadcaster,
+                        &context.tail,
+                        context.memory_tail,
+                        &context.broadcaster,
                     )?;
-                    run_cleanup(&mut conn, &path, &tables, cutoff_ms)
+                    run_cleanup(&mut conn, &context.path, &context.tables, policy)
                 })()
                 .map_err(|err: DnsError| err.to_string());
                 let _ = reply_tx.send(result);
@@ -181,58 +164,34 @@ pub(super) fn run_writer_thread(
             Ok(WriterCommand::ClearHistory { reply_tx }) => {
                 let result = (|| {
                     let prepared = prepare_pending(&mut pending)?;
-                    let _access = database_coordinator.write_access()?;
+                    let _access = context.database_coordinator.write_access()?;
                     flush_prepared(
                         &mut conn,
-                        &tables,
+                        &context.tables,
                         prepared,
-                        &tail,
-                        memory_tail,
-                        &broadcaster,
+                        &context.tail,
+                        context.memory_tail,
+                        &context.broadcaster,
                     )?;
-                    run_clear_history(&mut conn, &path, &tables, &tail)
+                    run_clear_history(&mut conn, &context.path, &context.tables, &context.tail)
                 })()
                 .map_err(|err: DnsError| err.to_string());
                 let _ = reply_tx.send(result);
             }
             #[cfg(test)]
             Ok(WriterCommand::Flush { reply_tx }) => {
-                let result = flush_pending_coordinated(
-                    &mut conn,
-                    &tables,
-                    &mut pending,
-                    &tail,
-                    memory_tail,
-                    &broadcaster,
-                    &database_coordinator,
-                )
-                .map_err(|err| err.to_string());
+                let result = flush_pending_coordinated(&mut conn, &mut pending, &context)
+                    .map_err(|err| err.to_string());
                 let _ = reply_tx.send(result);
             }
             Err(RecvTimeoutError::Timeout) => {
-                flush_pending_coordinated(
-                    &mut conn,
-                    &tables,
-                    &mut pending,
-                    &tail,
-                    memory_tail,
-                    &broadcaster,
-                    &database_coordinator,
-                )?;
-                if stop_requested.load(Ordering::Relaxed) {
+                flush_pending_coordinated(&mut conn, &mut pending, &context)?;
+                if context.stop_requested.load(Ordering::Relaxed) {
                     break;
                 }
             }
             Err(RecvTimeoutError::Disconnected) => {
-                flush_pending_coordinated(
-                    &mut conn,
-                    &tables,
-                    &mut pending,
-                    &tail,
-                    memory_tail,
-                    &broadcaster,
-                    &database_coordinator,
-                )?;
+                flush_pending_coordinated(&mut conn, &mut pending, &context)?;
                 break;
             }
         }
@@ -243,17 +202,37 @@ pub(super) fn run_writer_thread(
 
 fn flush_pending_coordinated(
     conn: &mut Connection,
-    tables: &TableNames,
     pending: &mut Vec<PendingRecord>,
-    tail: &Arc<Mutex<VecDeque<RecordDetail>>>,
-    memory_tail: usize,
-    broadcaster: &broadcast::Sender<RecordDetail>,
-    database_coordinator: &DatabaseCoordinator,
+    context: &WriterThreadContext,
 ) -> Result<()> {
     let prepared = prepare_pending(pending)?;
-    let _access = database_coordinator.read_access()?;
-    let _writer = database_coordinator.writer()?;
-    flush_prepared(conn, tables, prepared, tail, memory_tail, broadcaster)
+    // Size enforcement only needs to react to growth: the record count can
+    // only exceed the limit through writes, so idle flushes skip the count.
+    // Keep the count so enforcement can run enough delete batches for the
+    // whole write batch, even when batch_size > CLEANUP_BATCH_SIZE.
+    let wrote_records = prepared.len();
+    {
+        let _access = context.database_coordinator.read_access()?;
+        let _writer = context.database_coordinator.writer()?;
+        flush_prepared(
+            conn,
+            &context.tables,
+            prepared,
+            &context.tail,
+            context.memory_tail,
+            &context.broadcaster,
+        )?;
+    }
+    if wrote_records > 0 {
+        enforce_size_limit(
+            conn,
+            &context.tables,
+            &context.database_coordinator,
+            context.retention_size,
+            wrote_records,
+        );
+    }
+    Ok(())
 }
 
 fn flush_prepared(
@@ -299,42 +278,69 @@ fn insert_record(
     Ok(prepared.detail)
 }
 
+/// Row-selection strategy for one cleanup batch. Selection always runs
+/// oldest-first so both retention thresholds converge to "keep the newest".
+#[derive(Debug, Clone, Copy)]
+pub(super) enum CleanupScope {
+    /// Records strictly older than a millisecond cutoff (time-based retention).
+    OlderThan(i64),
+    /// Every record not among the newest `max_records`, oldest-first, one
+    /// batch. The kept set is `ORDER BY created_at_ms DESC, id DESC LIMIT
+    /// max_records`; this needs no `COUNT(*)` and cannot over-delete below the
+    /// configured cap. `max_records` is rendered as a bare integer, never
+    /// bound input, and clamped to SQLite's i64 LIMIT range.
+    KeepNewest(u64),
+    /// Every record (manual clear).
+    All,
+}
+
 // Record deletion and reclamation of only the affected dictionary entries
 // share one transaction, so a failed batch cannot strand orphaned entries.
-fn delete_batch(
-    conn: &mut Connection,
-    tables: &TableNames,
-    cutoff_ms: Option<i64>,
-) -> Result<usize> {
+// A single DELETE ... RETURNING removes the selected rows and yields the ids
+// needed for dictionary reclamation; no separate SELECT + per-id DELETE loop.
+fn delete_batch(conn: &mut Connection, tables: &TableNames, scope: CleanupScope) -> Result<usize> {
     let tx = conn.transaction()?;
-    let predicate = if cutoff_ms.is_some() {
-        "created_at_ms < ?1"
-    } else {
-        "1=1"
+    let (predicate, batch_limit, cutoff_ms): (String, usize, Option<i64>) = match scope {
+        CleanupScope::OlderThan(cutoff_ms) => (
+            "created_at_ms < ?1".to_string(),
+            CLEANUP_BATCH_SIZE,
+            Some(cutoff_ms),
+        ),
+        CleanupScope::KeepNewest(max_records) => {
+            let limit = max_records.min(i64::MAX as u64);
+            (
+                format!(
+                    "id NOT IN (SELECT id FROM {} ORDER BY created_at_ms DESC, id DESC LIMIT {})",
+                    tables.records, limit
+                ),
+                CLEANUP_BATCH_SIZE,
+                None,
+            )
+        }
+        CleanupScope::All => ("1=1".to_string(), CLEANUP_BATCH_SIZE, None),
     };
     let sql = format!(
-        "SELECT id,trace_id,question_set_id FROM {} WHERE {predicate} ORDER BY created_at_ms,id LIMIT {CLEANUP_BATCH_SIZE}",
-        tables.records
+        "DELETE FROM {records}
+         WHERE id IN (
+             SELECT id FROM {records}
+             WHERE {predicate}
+             ORDER BY created_at_ms, id
+             LIMIT {batch_limit}
+         )
+         RETURNING id, trace_id, question_set_id",
+        records = tables.records,
     );
     let mut stmt = tx.prepare(&sql)?;
-    let mut rows = stmt.query(params_from_iter(cutoff_ms))?;
-    let mut selected = Vec::new();
-    while let Some(row) = rows.next()? {
-        selected.push((
-            row.get::<_, i64>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)?,
-        ));
-    }
-    drop(rows);
+    let selected = stmt
+        .query_map(params_from_iter(cutoff_ms), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
-    {
-        let mut delete =
-            tx.prepare_cached(&format!("DELETE FROM {} WHERE id=?1", tables.records))?;
-        for (id, _, _) in &selected {
-            delete.execute([id])?;
-        }
-    }
     for (dictionary, column, mut candidates) in [
         (
             &tables.traces,
@@ -362,27 +368,118 @@ fn run_cleanup(
     conn: &mut Connection,
     path: &Path,
     tables: &TableNames,
-    cutoff_ms: i64,
+    policy: CleanupPolicy,
 ) -> Result<CleanupResult> {
     checkpoint_wal(conn)?;
     let before = read_space_stats(conn, path)?;
-    let mut deleted_records = 0usize;
+    let mut deleted_expired = 0usize;
+    let mut deleted_overflow = 0usize;
     let mut peak_wal_bytes = 0;
     loop {
-        let deleted = delete_batch(conn, tables, Some(cutoff_ms))?;
+        let deleted = delete_batch(conn, tables, CleanupScope::OlderThan(policy.cutoff_ms))?;
         if deleted == 0 {
             break;
         }
-        deleted_records = deleted_records.saturating_add(deleted);
+        deleted_expired = deleted_expired.saturating_add(deleted);
         observe_wal_size(path, &mut peak_wal_bytes)?;
         checkpoint_wal(conn)?;
+    }
+    if let Some(max_records) = policy.max_records {
+        loop {
+            let deleted = delete_batch(conn, tables, CleanupScope::KeepNewest(max_records))?;
+            if deleted == 0 {
+                break;
+            }
+            deleted_overflow = deleted_overflow.saturating_add(deleted);
+            observe_wal_size(path, &mut peak_wal_bytes)?;
+            checkpoint_wal(conn)?;
+        }
     }
     let reclaimable = read_space_stats(conn, path)?;
     let space = reclaim_database_space(conn, path, before, reclaimable, peak_wal_bytes)?;
     Ok(CleanupResult {
-        deleted_records,
+        deleted_records: deleted_expired.saturating_add(deleted_overflow),
+        deleted_expired,
+        deleted_overflow,
         space,
     })
+}
+
+// Cheap indexed probe for "is there any row beyond the newest `max_records`?"
+// Uses `created_at_ms DESC, id DESC` with early exit instead of COUNT(*), and
+// does not take any app-level lock so within-limit flushes stay free.
+fn has_excess_records(conn: &Connection, tables: &TableNames, max_records: u64) -> Result<bool> {
+    let limit = max_records.min(i64::MAX as u64);
+    Ok(conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM {} ORDER BY created_at_ms DESC, id DESC LIMIT 1 OFFSET {})",
+            tables.records, limit
+        ),
+        [],
+        |row| row.get::<_, i64>(0).map(|value| value != 0),
+    )?)
+}
+
+// Writer-thread inline enforcement: keeps the persisted record count at
+// `retention_size` between periodic cleanups so flash-constrained hosts can
+// bound disk usage below one `cleanup_interval_hours` window regardless of
+// traffic rate. Deliberately bounded work: each flush removes at most as many
+// delete batches as its writes need (`ceil(wrote_records /
+// CLEANUP_BATCH_SIZE)`), no space reclaim (the periodic cleanup owns VACUUM),
+// and failures only log so record writing continues. This keeps the cap
+// effective when batch_size exceeds CLEANUP_BATCH_SIZE instead of letting the
+// excess grow until the periodic cleanup runs.
+//
+// Each batch takes `read_access` + `writer` (not the exclusive `write_access`)
+// and releases them before the next batch. Inline enforcement never VACUums,
+// so WAL readers can keep reading committed snapshots; other recorders sharing
+// the file only wait for one batch at a time instead of the whole loop.
+//
+// The kept set is derived directly with `CleanupScope::KeepNewest`, so no
+// `COUNT(*)` is needed to size a batch: a cheap indexed existence probe skips
+// the lock on within-limit flushes, and each delete batch simply removes the
+// oldest rows outside the newest `retention_size`.
+fn enforce_size_limit(
+    conn: &mut Connection,
+    tables: &TableNames,
+    database_coordinator: &DatabaseCoordinator,
+    retention_size: Option<u64>,
+    wrote_records: usize,
+) {
+    let Some(max_records) = retention_size else {
+        return;
+    };
+    if wrote_records == 0 {
+        return;
+    }
+    let max_batches = wrote_records.div_ceil(CLEANUP_BATCH_SIZE);
+    let result: Result<usize> = (|| {
+        // Indexed probe, no COUNT(*) and no lock for within-limit flushes.
+        if !has_excess_records(conn, tables, max_records)? {
+            return Ok(0usize);
+        }
+        let mut deleted_total = 0usize;
+        for _ in 0..max_batches {
+            // Same lock order as flush_prepared. Dropped at the end of every
+            // iteration so API readers and other writers can interleave.
+            let _access = database_coordinator.read_access()?;
+            let _writer = database_coordinator.writer()?;
+            let deleted = delete_batch(conn, tables, CleanupScope::KeepNewest(max_records))?;
+            if deleted == 0 {
+                break;
+            }
+            deleted_total = deleted_total.saturating_add(deleted);
+        }
+        if deleted_total > 0 {
+            // Reclaim WAL space opportunistically without an app-level lock;
+            // a busy checkpoint from a concurrent reader is harmless here.
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)");
+        }
+        Ok(deleted_total)
+    })();
+    if let Err(err) = result {
+        warn!("query_recorder size-limit enforcement failed: {err}");
+    }
 }
 
 fn run_clear_history(
@@ -413,7 +510,7 @@ where
     let mut cleared_records = 0usize;
     let mut peak_wal_bytes = 0;
     loop {
-        let deleted = delete_batch(conn, tables, None)?;
+        let deleted = delete_batch(conn, tables, CleanupScope::All)?;
         if deleted == 0 {
             break;
         }
@@ -672,7 +769,11 @@ pub(super) fn load_record_detail(
         .optional()?;
 
     let Some(record) = record else {
-        return Ok(None);
+        // A count-based eviction can remove the SQLite row while its full
+        // RecordDetail is still in the live tail (and therefore still visible
+        // through SSE and `stream?tail=n`). Keep detail lookup working for
+        // those rows instead of returning 404 for a record the client can see.
+        return load_tail_record_detail(&backend, record_id);
     };
 
     let steps = load_steps(&conn, &backend.tables, record.trace_id)?;
@@ -680,6 +781,27 @@ pub(super) fn load_record_detail(
         .pop()
         .ok_or_else(|| DnsError::plugin("query_recorder missing record during assembly"))?;
     Ok(Some(RecordDetail { record, steps }))
+}
+
+// SQLite remains the source of truth for persisted rows. This fallback only
+// covers ids absent from SQLite but still present in this recorder's in-memory
+// tail. With the monotonic record ids from the eviction fix, an evicted id
+// cannot later identify a different request.
+fn load_tail_record_detail(
+    backend: &RecorderBackend,
+    record_id: i64,
+) -> Result<Option<RecordDetail>> {
+    let guard = backend
+        .tail
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Tail is oldest -> newest; prefer the newest detail if an old database
+    // contains duplicate ids.
+    Ok(guard
+        .iter()
+        .rev()
+        .find(|detail| detail.record.id == record_id)
+        .cloned())
 }
 
 // Both CTEs are bounded. The probe row is excluded before any aggregation.
