@@ -405,21 +405,57 @@ flowchart TD
 
 `QueryRecorderConfig` / `ResolvedRecorderConfig` 新增 `Option<u64>`;缺省 `None` = 不限制,`Some(0)` 启动报错。per-tag 生效,与 `retention_days` 构成双阈值,任一达到即触发清理。WebUI 表单、locale、website 中英文档均同步;无默认值变化,`SCHEMA_VERSION` 仍 v2。
 
-### 14.2 内联强制从「一批」到「按写入量分批」
+### 14.2 内联强制从「一批」到「按写入量分批 + bounded overflow」
 
-`enforce_size_limit` 仍挂在 `flush_pending_coordinated` 末尾且仅非空 flush 触发。原始实现每次只调用一次 `delete_batch(Oldest(excess))`,而 `Oldest` 内部 clamp 到 `CLEANUP_BATCH_SIZE = 1000`,导致 `batch_size: 2048` 时每次净留 1048 条、两次后 2096 条——超额增长到周期清理才收敛。
+`enforce_size_limit` 仍挂在 `flush_pending_coordinated` 末尾且仅非空 flush 触发。原始实现每次只调用一次 `delete_batch(Oldest(excess))`,而 `Oldest` 内部 clamp 到 `CLEANUP_BATCH_SIZE = 1000`,导致 `batch_size: 2048` 时每次净留 1048 条、两次后 2096 条——超额增长到周期清理才收敛。评审提交 `cbf66fb2`.先加多批次。
 
-最终实现把本批实际写入条数 `wrote_records` 传入 enforcement,最多执行 `wrote_records.div_ceil(CLEANUP_BATCH_SIZE)` 个删除批次:
+**14.2.1 多批次。**把本批实际写入条数 `wrote_records` 传入 enforcement,最多执行 `wrote_records.div_ceil(CLEANUP_BATCH_SIZE)` 个删除批次。批次数与写入量同阶,`batch_size > 1000` 也在每次写入后收敛到 `retention_size`;空间回收仍由周期清理独占。回归用例 `test_query_recorder_retention_size_keeps_pace_with_large_batch`.批次数与写入量同阶。
+
+**14.2.2 读取正确性。**只共享 `read_access` 不够：reader 操作本身是多段 SELECT（records，再 questions/traces），中间没有 read transaction.`4596be78`.让每个删除批次取 `write_access`,排除 reader，防止 `delete_batch`.先回收孤儿字典、后被 reader 读取，或 id 被后续 insert 复用；批间释放，不恢复整轮独占。回归用例 `inline_eviction_waits_for_active_reader`.最长连续阻塞限制为单批 ≤1000.
+
+**14.2.3 SQL 性能。**评审还逐步优化了删除 SQL：
 
 ```text
-COUNT(*) 无超额 → 直接返回(不取写锁)
-有超额 → write_access → loop(最多 ceil(wrote_records / 1000) 轮)
-            COUNT(*) → excess → delete_batch(Oldest(excess)) // 单批 ≤ 1000
-            excess == 0 或删除无进展 → break
-        有删除 → wal_checkpoint(PASSIVE)
+原始 SELECT + N × DELETE
+→ COUNT(*) + Oldest(excess)               [只处理 bounded overflow]
+→ KeepNewest NOT IN retained ids          [bf5012fd；被发现 O(cap)]
+→ Oldest(excess) + meta.record_count      [31bc9019；最终]
 ```
 
-批次数与写入量同阶,`batch_size > 1000` 也在每次写入后收敛到 `retention_size`;空间回收仍由周期清理独占。评审提交 `cbf66fb2`,回归用例 `test_query_recorder_retention_size_keeps_pace_with_large_batch`。
+- `bf5012fd`.用 `KeepNewest(id NOT IN (SELECT id ... LIMIT retention_size))`.去掉 `COUNT(*)`,但实测会物化 retained ID 集合；`OFFSET`.probe + `ORDER BY`.都会 O(cap);大 `retention_size`.每 flush 明显扫 cap。
+- `baff82c9`.把 `SELECT + per-id DELETE`.改为单条 `DELETE ... RETURNING`,返回 `id,trace_id,question_set_id`.给字典回收；不再逐行发 N 个 DELETE。
+- `5cec2c4f`.读连接精简 PRAGMA:删除每请求重复 `journal_mode` / `synchronous`,保留 `query_only`、`foreign_keys` 防御性、`temp_store=FILE`、`cache_size=-4096`、`mmap_size=0`.连接池化暂未做，需压测。
+- `31bc9019`.不用 `COUNT(*)`,不 `OFFSET retention_size`,不 `NOT IN`.重建 retained IDs。
+
+**14.2.4 maintained count。**`records`.删除/插入已经在做事务，顺便维护 per-tag `meta.record_count`.即可避免扫描:
+
+```text
+insert_batch +k
+delete_batch -n                // n = DELETE ... RETURNING 实际返回行数
+meta.record_count += / -       // 同事务
+record_count O(1) → excess = retained.saturating_sub(retention_size)
+Oldest(min(excess,1000))       // 只选/删 bounded overflow
+```
+
+- inline + periodic + `ClearHistory`.共用 `insert_batch` / `delete_batch`,计数不漂移；失败同事务回滚。
+- writer 启动 `ensure_record_count`.seed;key 缺失 / 负数 / 非数字 / 旧库时,repair 做一次 `SELECT COUNT(*)`.并写回;不是每 flush `COUNT(*)`.
+- repair 用 `COUNT(*)`.只处理 legacy / corrupted metadata,不是 retention per-flush；正常路径只读 `record_count`.O(1)。
+- `record_count`.是 per-tag `meta`.key,不改表结构、不 bump `SCHEMA_VERSION`。
+
+最终伪码:
+
+```text
+retained = meta.record_count                    // O(1)
+excess   = retained.saturating_sub(max_records)
+if excess == 0: return                          // no lock
+for _ in 0..ceil(wrote_records / 1000):
+    write_access                                // one batch
+    excess = record_count.saturating_sub(max_records)
+    if excess == 0: break
+    delete_batch(Oldest(min(excess, 1000)))     // ORDER BY created_at_ms,id LIMIT N
+    drop(write_access)                          // interleave between batches
+wal_checkpoint(PASSIVE) if deleted
+```
 
 ### 14.3 record id 单调:应用层 `AUTOINCREMENT` 语义
 
@@ -456,4 +492,4 @@ meta.last_record_id = 新高水位                           // 同事务 upsert
 | `batch_size=2048` + `retention_size=10` | 无条数上限 | 每次满 flush 后仍为 10 条(3 个有界删除批次) |
 | count eviction 删除当前 max id | 下一条复用该 id | `meta.last_record_id` 单调,id 不复用 |
 | 点击 SSE/tail 中已驱逐的行 | 404 | `/records/{id}` 回退到 in-memory tail,返回完整 `RecordDetail` |
-| 表结构 / schema revision | v2 六表族 | 不变;仅 `meta` 多一个 key |
+| 表结构 / schema revision | v2 六表族 | 不变;`meta`.新增 `last_record_id` + `record_count`.key |

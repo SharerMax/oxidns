@@ -16,6 +16,7 @@
 | ISSUE-006 | count-based eviction 后 `records.id` 被复用 | 中 | 已修复（`e1a99d80`，`feat/query-recorder-retention-size`） |
 | ISSUE-007 | 已驱逐但仍在 tail/SSE 可见的记录详情 404 | 中 | 已修复（`12c8286e`） |
 | ISSUE-008 | `batch_size > 1000` 时 `retention_size` 超额增长 | 中 | 已修复（`cbf66fb2`） |
+| ISSUE-009 | `KeepNewest` 每次 flush 重建 retained ID 集合 / O(cap) 扫描 | 中 | 已修复（`31bc9019`,取代 `bf5012fd`.KeepNewest) |
 
 ---
 
@@ -491,3 +492,47 @@ id 空间破坏发生在后台 writer，不影响请求延迟；影响调试/检
 ### 4. 修复与状态
 
 `flush_pending_coordinated` 传入本批实际写入条数；`enforce_size_limit` 最多执行 `ceil(wrote_records / 1000)` 个有界删除批次，每轮重算 excess，有删除才做 PASSIVE checkpoint。批次数与写入量同阶，无超额时不取写锁。回归用例 `test_query_recorder_retention_size_keeps_pace_with_large_batch`。website zh/en 生效时机说明同步更正。已修复。
+
+---
+
+## ISSUE-009 `KeepNewest` 每次 flush 重建 retained ID 集合 / O(cap) 扫描
+
+**级别**：中（小批写入 + 已接近大 `retention_size` 时严重放大每次 flush 的数据库工作）
+**发现方式**：`feat/query-recorder-retention-size` 评审，SQLite query plan + VM-operation reproduction
+**状态**：已修复（`31bc9019`；取代 `bf5012fd`.KeepNewest 中间态）
+
+### 1. 现象
+
+`bf5012fd`.`KeepNewest` 用：
+
+```sql
+id NOT IN (
+    SELECT id FROM records
+    ORDER BY created_at_ms DESC, id DESC
+    LIMIT retention_size
+)
+ORDER BY created_at_ms, id
+LIMIT CLEANUP_BATCH_SIZE
+```
+
+试图避免 `COUNT(*)`,但每个删除批次都先物化最新 `retention_size`.ids. `retention_size`.例如 1,000,000，一次 64-row flush 也可能先读 million-ID 集合。若 actual overflow <1000，外层查询在找满 deletion limit 前扫描大量 retained rows. `LIMIT 1 OFFSET retention_size`.前置 probe 也要走 retention_size.因为 `DELETE`.持有 shared-file `writer`,持续流量会让共享同一 SQLite 文件的 recorders 排队，bounded queues fill，`enqueue`.`try_send`.drop records.
+
+### 2. 证据
+
+SQLite query plan 显示 `LIST SUBQUERY`.materialization + scan retained `records`; preceding `OFFSET`.probe uses index scan with `OFFSET retention_size`.用户给出的 indexed reproduction 对 64-row flush 报约 15 million VM operations.不能把 `COUNT(*)`.去掉等同于"只删 overflow".
+
+### 3. 根因
+
+`KeepNewest`.计算"保留最新 N"必须知道每条 candidate 是否在 newest-N 集合；不维护 count,SQLite 只能构造 retained set.问题是 `retention_size`.大 + writes small.
+
+### 4. 修复
+
+不再从 `records`.临时重建 retained IDs.增加 per-tag `meta.record_count`,与 inserts/deletes 同事务维护；retention checks 读 O(1).`record_count`,计算 `excess = retained.saturating_sub(max_records)`,调用 `CleanupScope::Oldest(min(excess, CLEANUP_BATCH_SIZE))`.只从 `ORDER BY created_at_ms,id`.索引读取 / 删除 oldest bounded overflow.每个删除 `n`.从 `DELETE ... RETURNING`.实际返回行数；同事务 `record_count -= n`.insert `+k`.
+
+- `record_count`.缺失 / 负数 / 非数字 / legacy / corrupted 时,`ensure_record_count`.repair 用一次 `COUNT(*)`;正常路径不 `COUNT(*)`.
+- `record_count`.和 `records`.同 `tx`,rollback.一起；`ClearHistory`,expiry,eviction,inline,periodic.不绕过。
+- writer `write_access`.仍保护 reader / dictionary consistency;这个性能问题与 `4596be78`.正确性修复叠加，不取代它。
+
+### 5. 复现与验证
+
+SQLite `EXPLAIN QUERY PLAN`.确认 `Oldest(N)`.只 `ORDER BY created_at_ms,id LIMIT N`,无 `NOT IN`,无 `OFFSET`,不物化 retained IDs.`query_recorder`.测试 `record_count_tracks_inserts_and_deletes`,`count_retention_scope_deletes_oldest_records`,`size_retention_cleanup_trims_to_limit_and_keeps_newest`,`size_and_time_thresholds_combine_in_one_cleanup_pass`,`test_query_recorder_retention_size_keeps_pace_with_large_batch`.和全量门禁通过。未在 repo 测试中硬编码"15 million VM operations",但 query-shape reproduction 指向该开销，源码终态已移除对应查询。
