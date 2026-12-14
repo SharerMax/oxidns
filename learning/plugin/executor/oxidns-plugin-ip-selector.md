@@ -1,6 +1,6 @@
 # OxiDNS `ip_selector` 插件实现解析
 
-> 分析基线：main v1.7.1（`ad2046d3`）· 2026-11-14。
+> 分析基线：上游 v1.8.0 分支（`8fbfdaf5`，2026-12-14）· 同步 2026-12-15。
 > 代码位置：`src/plugin/executor/ip_selector/`（`mod.rs` 424、`config.rs` 484、`probe.rs` 470、`policy.rs` 220、`metrics.rs` 253、`tests.rs` 682 行）。
 > Feature 门控：`plugin-ip-selector`（`Cargo.toml:296`）；探测缓存复用 `src/infra/cache/ttl.rs` 的 `TtlCache`（与 `cache` 插件同一容器）。
 > 本文只描述当前代码实际行为；与文档/注释不一致之处集中在第 14 节。

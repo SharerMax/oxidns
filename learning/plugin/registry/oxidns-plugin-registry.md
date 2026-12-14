@@ -1,6 +1,6 @@
 # OxiDNS 插件 registry 实现解析
 
-> 分析基线：main `v1.7.1`（`ad2046d3`）· 2026-11-14。
+> 分析基线：上游 v1.8.0 分支（`8fbfdaf5`，2026-12-14）· 同步 2026-12-15。
 > 代码位置：`src/plugin/registry/`（`catalog.rs` 89 行、`context.rs` 194 行、`init_plan.rs` 136 行、`mod.rs` 694 行、`runtime.rs` 341 行、`tests.rs` 969 行）；
 > 运行时结构定义在 `src/plugin/mod.rs`（605 行），依赖分析在 `src/plugin/dependency.rs`（664 行），应用集成在 `src/app/bootstrap.rs`（`start_application` / `stop_application`）与 `src/app.rs`（`reload_application`）。
 > 生态位概述见 `../oxidns-plugin.md`；本文只描述当前代码实际行为；与文档/注释不一致之处集中在第 13 节；本分支独有实现见第 14 节。
@@ -241,7 +241,7 @@ flowchart LR
 
 **停止 `stop_with`**（`runtime.rs:194-213`）：`before_plugins` 回调（bootstrap 用它停 API）→ `take` current → 旧世代 `destroy()` → `outbound::clear_global()` → `after_plugins` 回调（`task::stop_all` + 清 controller）。`destroy_runtime`（`runtime.rs:186-188`）是它的空回调封装。
 
-**reload 编排**在应用层（`src/app.rs:379-437`）：`reload_application` 调 `bootstrap::stop_application`（走 `stop_with` 销毁旧代）后再次 `start_application`（走 `start_with` 建新代）——**先停后建，失败用 previous_config 回滚**；没有 staged/候选并存的世代切换。详情见 `../oxidns-plugin.md` 第 10 节。
+**reload 编排**在应用层（`src/app.rs:378-436`）：`reload_application` 调 `bootstrap::stop_application`（走 `stop_with` 销毁旧代）后再次 `start_application`（走 `start_with` 建新代）——**先停后建，失败用 previous_config 回滚**；没有 staged/候选并存的世代切换。详情见 `../oxidns-plugin.md` 第 10 节。
 
 debug 构建有可选的测试串行化开关（`enable_runtime_test_serialization` + `TestRuntimeGuard`，`runtime.rs:16-39`）：测试持 `OwnedMutexGuard` 存入 registry，下一个 init 需等前一个测试的运行时真正销毁——guard 的获取刻意放在 lifecycle 锁**之外**，避免死锁（`runtime.rs:140-146` 注释）。
 
@@ -298,14 +298,14 @@ flowchart TD
 3. **`plugin_tags()` 顺序不稳定**：直接取 DashMap 迭代序（`registry/mod.rs:598-603`）；`runtime_controls()` 则显式按 tag 排序。调用方若依赖 tag 顺序需自行排序。
 4. **quick setup 插件的指标孤儿**：quick setup 插件若在 `init` 里注册指标源（如 forward），其 `destroy` 由 sequence 代调，指标注销路径正常；但它们不占 `plugin_count`、不出现在任何 API 插件列表，与"tag 可见性"直觉有偏差——排障时需知道 `qs.exec.*`/`qs.match.*` 前缀 tag 的来源。
 5. **`load_catalog` 与 `analyze_configuration` 的轻度重复**：两者都从 inventory 重建工厂表并做重复类型检测（`registry/mod.rs:143-148` vs `plugin/mod.rs:111-164`）。后者面向静态分析独立成套，代价是同类逻辑两份。
-6. **世代切换是先停后建**：`initialize` 开头即销毁旧世代（`runtime.rs:74-78`），应用层 reload 也是 stop → start 的顺序，切换期间存在短暂停服窗口；插件初始化期看到的 outbound 一定是本代的（没有旧 profile 可见性问题），但"零停机"不在 main 的能力集内。本分支曾实现 staged reload 解除该窗口，未进 main，见第 14 节。
+6. **世代切换是先停后建**：`initialize` 开头即销毁旧世代（`runtime.rs:74-78`），应用层 reload 也是 stop → start 的顺序，切换期间存在短暂停服窗口；插件初始化期看到的 outbound 一定是本代的（没有旧 profile 可见性问题），但"零停机"不在 v1.8.0 的能力集内。本分支曾实现 staged reload 解除该窗口，未进 v1.8.0，见第 14 节。
 
 ## 14. 分支特有实现（未进 main）
 
-以下实现只存在于 `fix/code-review-priorities` 分支，main（v1.7.1）没有对应代码：
+以下实现只存在于 `fix/code-review-priorities` 分支，v1.8.0 没有对应代码：
 
-- **Staged reload / 候选世代并存**：`stage_runtime` / `commit_staged_runtime` / `prepare_assembly` / `activate_assembly` 两段式、候选 API hub 提前安装、指标 staging（`begin_metric_staging` / `flush_metric_staging` / `abort_metric_staging`，候选 metric 注册进暂存区避免旧代注销误删）、SO_REUSEPORT 双代绑定。提交：`36b27388`、`b7c93320`、`72637c47`、`cd9881f4`、`03ac4154`。设计与 PR 系列见 `pr-doc/pr-series-staged-reload.md`、`pr-doc/design-zero-downtime-reload.md`。
-- **`PluginCreateContext.candidate` 字段**：分支提交 `31f20124` 删除了该恒为 `false`、无消费者的字段（同处补齐 `dependents` 文档）；main 的 `PluginCreateContext` 只有 `dependents`，无 candidate 语义。
+- **Staged reload / 候选世代并存**：`stage_runtime` / `commit_staged_runtime` / `prepare_assembly` / `activate_assembly` 两段式、候选 API hub 提前安装、指标 staging（`begin_metric_staging` / `flush_metric_staging` / `abort_metric_staging`，候选 metric 注册进暂存区避免旧代注销误删）、SO_REUSEPORT 双代绑定。提交：`36b27388`、`b7c93320`、`72637c47`、`cd9881f4`、`03ac4154`。设计与 PR 系列见 `pr-doc/pr-series-staged-reload.md`、`pr-doc/design/design-zero-downtime-reload.md`。
+- **`PluginCreateContext.candidate` 字段**：分支提交 `31f20124` 删除了该恒为 `false`、无消费者的字段（同处补齐 `dependents` 文档）；v1.8.0 的 `PluginCreateContext` 只有 `dependents`，无 candidate 语义。
 - **信号量连接池重构**：`ac055074`、`cd9f5cbc`、`3e3db421`（见 `pr-doc/pr-series-semaphore-pools.md`）。
-- **cache single-flight**：`4c4cb1dc`、`659dcf15`（见 `pr-doc/pr-body-cache-hardening.md`）。
-- **`Server::run()` 标记 `#[deprecated]`**：main 上 `run()` 仍是普通 trait 方法，生产代码同样没有调用点（监听绑定与 spawn 发生在 `init()`）。
+- **cache single-flight**：`4c4cb1dc`、`659dcf15`（见 `pr-doc/pr-body/pr-body-cache-hardening.md`）。
+- **`Server::run()` 标记 `#[deprecated]`**：v1.8.0 上 `run()` 仍是普通 trait 方法，生产代码同样没有调用点（监听绑定与 spawn 发生在 `init()`）。

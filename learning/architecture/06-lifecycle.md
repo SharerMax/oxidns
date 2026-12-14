@@ -1,6 +1,6 @@
 # 生命周期与嵌套
 
-> 基线:main v1.7.1(`ad2046d3`) · 2026-11-14
+> 基线:上游 v1.8.0 分支(`8fbfdaf5`,2026-12-14) · 同步日期:2026-12-15
 
 ## 普通 executor 生命周期(四类插件通用路径)
 
@@ -57,13 +57,13 @@ flowchart TD
 - `cache` 未命中 → 调 next → 从 pc+1 跑到底;命中(short_circuit)→ **不调 next → 后续指令整体跳过**——"缓存短路"没有任何专门指令,不调 continuation 就是短路。
 - `redirect`:先改写 qname → next(剩余链用新名跑完)→ 恢复并前置 CNAME;`query_summary` / `metrics_collector`:next 之后做后处理。
 - 多个 with_next 嵌套按**洋葱 LIFO** 顺序完成;with_next 内部出错先跑完清理再冒泡(均有测试钉死)。
-- `with_next()` 只是向 ChainBuilder "要 continuation" 的开关(chain.rs:552-557);顺序编排权在插件的 `execute_with_next` 覆写——trait 默认实现是 "execute() 返回 Next 才透传 next"(executor/mod.rs:116-126)。
+- `with_next()` 只是向 ChainBuilder "要 continuation" 的开关(chain.rs:552-557);顺序编排权在插件的 `execute_with_next` 覆写——trait 默认实现是 "execute() 返回 Next 才透传 next"(executor/mod.rs:118-128)。
 
 ```mermaid
 flowchart TD
     A["同一序列的指令流: cache(with_next) → forward → ttl → query_summary"]
-    A -->|未命中 → 调 next()| B["continuation 从 pc+1 跑完剩余指令<br/>结果回到 cache:写缓存 → 返回"]
-    A -->|命中 → 不调 next()| C["forward / ttl / … 整体跳过<br/>直接返回缓存应答(短路)"]
+    A -->|未命中 → 调 next| B["continuation 从 pc+1 跑完剩余指令<br/>结果回到 cache:写缓存 → 返回"]
+    A -->|命中 → 不调 next| C["forward / ttl / … 整体跳过<br/>直接返回缓存应答(短路)"]
     B --> D["with_next 指令返回后引擎不再推进 pc<br/>后续是否执行完全由执行器决定"]
     C --> D
 ```
@@ -80,7 +80,7 @@ flowchart TD
 
 ### MatcherRef 求值管线
 
-1. **三态控制先于谓词** — AlwaysFalse → `matched=reverse`;AlwaysTrue → `matched=!reverse`(matcher/mod.rs:146-162)——覆盖生效时**真实匹配逻辑根本不执行**(省热路径),取反在覆盖层即应用,保证 `!$matcher` 与运行时开关组合语义正确。
+1. **三态控制先于谓词** — AlwaysFalse → `matched=reverse`;AlwaysTrue → `matched=!reverse`(matcher/mod.rs:147-163)——覆盖生效时**真实匹配逻辑根本不执行**(省热路径),取反在覆盖层即应用,保证 `!$matcher` 与运行时开关组合语义正确。
 2. **谓词本体** — `matcher.is_match(context)`。
 3. **XOR 合成取反** — `matched != reverse`;结果为六值枚举 `MatcherEvaluation`(供 step-recording 区分 `always_true_not_matched` 等细节)。
 
@@ -105,7 +105,7 @@ flowchart TD
 | goto 子序列 | `exec: goto sub` | 子链任何结果(Next/Stop/Return)**直接作为父链结果**,父链剩余指令不执行。语义:切换到子链 |
 | 内联执行器 | `exec: forward 1.1.1.1` | init 时现场创建 `qs.exec.<seq>.<n>.<type>`,owner 持有生命周期;支持者需工厂覆写 quick_setup |
 | 内联匹配器 | `matches: qname domain:x.com` | 现场创建 `qs.match.<seq>.<n>.<idx>.<type>`;支持 `!` 取反;**不挂运行时控制** |
-| any_match 子表达式 | `any_match args: [expr, ...]` | 元素可为 `$tag` 或 quick-setup(`qs.match.<any>.<idx>.<type>`),init 时创建、自持生命周期(any_match.rs:131-171) |
+| any_match 子表达式 | `any_match args: [expr, ...]` | 元素可为 `$tag` 或 quick-setup(`qs.match.<any>.<idx>.<type>`),init 时创建、自持生命周期(any_match.rs:138-174) |
 | cron 任务内联 | cron 任务的 exec 列表 | 可 `$tag` 引用或内联(`qs.cron.<tag>.<job>.<idx>`,cron.rs:568);离开请求路径按计划触发 |
 | probe 委托 | dual_selector 的 `probe_executor` | 被引执行器在**复制的子上下文**中代发探测请求,与主查询隔离 |
 
@@ -125,5 +125,5 @@ flowchart TD
 | 内联 matcher 不可运行时开关 | quick-setup matcher 的 `MatcherRef::new` 不带控制包装(chain.rs:671),命名引用才挂三态控制(chain.rs:649)。要让 matcher 支持 API / WebUI 动态开关,必须命名声明 + `$tag` 引用 |
 | with_next 会"接管推进权" | ExecutorWithNext 指令返回后引擎不再前进 pc(chain.rs:233-273)——**之后同序列的指令是否执行,完全取决于该执行器是否调 next**:cache 命中不调 next 即整体跳过后续(这就是短路机制);子序列里的 cache 只覆盖子链;父链的 cache 会把整个 jump 指令(含子链执行)包进去 |
 | qs 实例对 API 不可见 | 内联实例不进 registry:插件列表、统计、运行时控制都看不到它们;需要独立观测/控制的插件应命名声明 |
-| 探测副作用不可回滚 | dual_selector 的 probe 在子上下文运行(dual_selector.rs:23-25):probe_executor 若含 ipset / script 等外部副作用,效果已发生、不会随主查询取消 |
+| 探测副作用不可回滚 | dual_selector 的 probe 在子上下文运行(dual_selector.rs:253-265):probe_executor 若含 ipset / script 等外部副作用,效果已发生、不会随主查询取消 |
 | 无运行期深度守卫 | 嵌套深度完全由配置决定(静态无环 → 必然有限),每层嵌套是一次 async 调用;极深的 jump 链会累积栈帧与延迟,但"环"在验证期即失败,不会运行期死循环 |

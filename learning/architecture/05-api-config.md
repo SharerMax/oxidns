@@ -1,15 +1,15 @@
 # API 与配置
 
-> 基线:main v1.7.1(`ad2046d3`) · 2026-11-14
+> 基线:上游 v1.8.0 分支(`8fbfdaf5`,2026-12-14) · 同步日期:2026-12-15
 
 ## 管理 API
 
-均在 `/api` 下,Basic 认证,可选 TLS + CORS。
+均在 `/api` 下,Basic 认证,可选 TLS + CORS。TLS 使用共享 AWS-LC crypto provider(支持 X25519MLKEM768 混合密钥交换);证书加载在 DNS 服务端与 API 间共用 `load_tls_config_from_path`,支持可选 mTLS client_ca。
 
 | 端点 | 功能 |
 |------|------|
 | `GET /healthz · /readyz · /health` | 健康 / 就绪(启动、插件初始化、监听状态) |
-| `GET /control` | 运行时长 + 采样进程指标(CPU / 内存) |
+| `GET /control` | 运行时长 + 采样进程指标(CPU / 内存;sysinfo 初始化失败时告警并降级,采样返回 0 值) |
 | `POST /shutdown · /restart · /reload` | 生命周期控制(经 AppController 命令通道) |
 | `GET /reload/status` | 重载状态(pending / in_progress / last_error / 最近时间戳)与配置版本(SHA256:running_version / target_version) |
 | `GET /system` | 系统信息:版本 · 构建能力(build_info)· OS / arch · 运行时长 · 配置路径 |
@@ -41,4 +41,4 @@
 
 ## WebUI
 
-Next.js 16 App Router + React 19 + TypeScript + Tailwind CSS 4 + Ant Design 6,CodeMirror 6 编辑 YAML(带 lint 与 diff 视图),recharts 图表,zustand 状态;页面:dashboard / logs / plugins / settings。构建为静态导出,由升级器安装到 `webui/` 目录,运行时由 API 的 `StaticFileServer` 提供。
+Next.js 16 App Router + React 19 + TypeScript + Tailwind CSS 4 + Ant Design 6,CodeMirror 6 编辑 YAML(带 lint 与 diff 视图),recharts 图表,zustand 状态;页面:dashboard / logs / plugins / settings。构建为静态导出,由升级器安装到 `webui/` 目录,运行时由 API 的 `StaticFileServer` 提供。日志页支持复制当前过滤结果(保留完整 target 与原始换行,不做视觉截断/折行;剪贴板不可用时自动选中并提示);插件定义覆盖 69 种类型(新增 `edns0opt` 类型与 `forward.bogus_answer_ips` 字段),`cache_skip_total` 的 `incomplete_answer` reason 标签已本地化,forward 指标定义补充 incomplete-alias / bogus 计数。

@@ -1,6 +1,6 @@
 # OxiDNS Executor 插件类别实现解析
 
-> 分析基线：main v1.7.1（`ad2046d3`）· 2026-11-14。
+> 分析基线：上游 v1.8.0 分支（`8fbfdaf5`，2026-12-14）· 同步 2026-12-15。
 > 代码位置：契约在 `src/plugin/executor/mod.rs`（139 行），实现在 `src/plugin/executor/*` 37 个工厂类型（35 个 `#[plugin_factory]` 属性注册 + `register_plugin_factory!` 注册的 `prefer_ipv4`/`prefer_ipv6`），continuation 类型本体在 `src/plugin/executor/sequence/chain.rs`。
 > 系统级视角见 `../oxidns-plugin.md`；单个 executor 深析见 `oxidns-plugin-cache.md` / `oxidns-plugin-sequence.md` / `oxidns-plugin-ecs-handler.md` / `oxidns-plugin-ip-selector.md`。
 > 本文只描述当前代码实际行为；与文档/注释不一致之处集中在第 11 节。
@@ -110,7 +110,7 @@ sequenceDiagram
 
 | 类型 | 职责 | 门控 |
 |---|---|---|
-| `forward` | 上游转发（single/concurrent 双实现） | 无 |
+| `forward` | 上游转发（single/concurrent 双实现；可选 `bogus_answer_ips` 应答过滤） | 无 |
 | `fallback` | 上游失败降级 | 无 |
 | `hosts` | 本地 hosts 解析 | 无 |
 | `response` | 合成响应 | `plugin-response` |
@@ -269,4 +269,4 @@ flowchart TD
 
 ## 分支特有实现（未进 main）
 
-分支 `fix/code-review-priorities` 上存在一个 main 没有的 executor：**`drop_edns0opt`**（`src/plugin/executor/drop_edns0opt.rs`）——按 blacklist（默认，移除所列 codes）/whitelist（仅保留所列 codes）两种模式剥离请求与响应中的 EDNS0 选项（`skip_request_strip: true` 可跳过请求侧），wrapping 模式处理返回路径。同时 main 的 `edns_filter`（请求 EDNS0 选项过滤）与 `load_balance`（多目标负载均衡）为本笔记基线（v1.7.1）新增的插件，已并入第 4 节生产清单。
+分支 `fix/code-review-priorities` 上存在一个 v1.8.0 没有的 executor：**`drop_edns0opt`**（`src/plugin/executor/drop_edns0opt.rs`）——按 blacklist（默认，移除所列 codes）/whitelist（仅保留所列 codes）两种模式剥离请求与响应中的 EDNS0 选项（`skip_request_strip: true` 可跳过请求侧），wrapping 模式处理返回路径。v1.8.0 已有 `edns_filter`（请求 EDNS0 选项过滤）、`forward_edns0opt` 与 `load_balance`（多目标负载均衡），均已并入第 4 节生产清单；`edns0opt` matcher 也已在 v1.8.0 中。

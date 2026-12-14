@@ -1,8 +1,8 @@
 # OxiDNS `cache` 插件实现解析
 
-> 分析基线：main v1.7.1（`ad2046d3`）· 2026-11-14。
+> 分析基线：上游 v1.8.0 分支（`8fbfdaf5`，2026-12-14）· 同步 2026-12-15。
 > 代码位置：`src/plugin/executor/cache/`，缓存容器复用 `src/infra/cache/ttl.rs`，响应分类复用 `src/core/response.rs`。
-> 本文只描述 main 实际行为；本分支（`fix/code-review-priorities`）独有的实现集中在文末「分支特有实现（未进 main）」一节，与文档/注释不一致之处集中在第 12 节。
+> 本文只描述 v1.8.0 实际行为；与文档/注释不一致之处集中在第 12 节。
 
 ## 1. 插件定位
 
@@ -26,7 +26,7 @@
 | fresh / stale / expired / miss 四态判定 | `mod.rs:844-986`（`try_cache_hit`） |
 | 命中可选短路（`short_circuit`） | `mod.rs:988-999`、`1422-1424` |
 | stale 命中后台异步刷新（去重、5s 超时） | `mod.rs:1119-1248` |
-| 正/负缓存 TTL 策略 | `mod.rs:1060-1093`、`1466-1542` |
+| 正/负缓存 TTL 策略 | `mod.rs:1060-1093`、`1466-1543` |
 | ECS 进入缓存键（可选）+ 链前 ECS 治理由 `ecs_handler` 承担 | `key.rs:74-112`、`mod.rs:811-813` |
 | 采样 LRU + 分层水位淘汰 | `mod.rs:615-809` |
 | wincode dump/load 持久化（激活门控 + 失败保护，PR #422） | `persistence.rs`、`mod.rs:1255-1381` |
@@ -36,7 +36,7 @@
 
 | 文件 | 行数（含测试） | 职责 |
 |---|---:|---|
-| `mod.rs` | 3724 | 配置解析、运行时结构、热路径、TTL 策略、清理/淘汰、持久化门控、工厂注册 |
+| `mod.rs` | 3761 | 配置解析、运行时结构、热路径、TTL 策略、清理/淘汰、持久化门控、工厂注册（v1.8.0 新增 `cache_skip_total` reason 标签测试） |
 | `key.rs` | 234 | 缓存键、ECS scope 摘要 |
 | `persistence.rs` | 626 | dump 编码/落盘、load 解码/重建键/TTL 钳制、启动恢复预算 |
 | `api.rs` | 891 | `/entries`、`/entries/delete`、`/entries/{id}`、`/flush`、`/dump`、`/load_dump` |
@@ -163,7 +163,7 @@ flowchart TD
 两个容易忽略的分支：
 
 1. **命中但未开启短路**：`cache` 已经把响应写进 context，仍会执行下游；下游若产生新响应，`cache` **不会**回写（`mod.rs:1426-1429`）。这避免每次命中都刷新 TTL 造成“永不过期”，但下游行为可能覆盖缓存结果。
-2. **并发 miss 无合并**：main 没有 single-flight——同一时刻多个并发冷 miss 会各自执行下游取数，写入路径靠 `insert_or_update` 的原位替换收敛（并发冷 miss 是分支特有实现的修复目标，见文末）。
+2. **并发 miss 无合并**：v1.8.0 仍没有 single-flight——同一时刻多个并发冷 miss 会各自执行下游取数，写入路径靠 `insert_or_update` 的原位替换收敛。
 
 ### 4.3 缓存键
 
@@ -194,22 +194,22 @@ ECS 摘要（`key.rs:74-100`）：
 
 ### 4.5 并发 miss 行为（无 single-flight）
 
-main 的 miss 路径没有请求合并：并发到达的冷/过期 miss 各自执行下游、各自竞争写入。由于 `TtlCache::insert_or_update` 是原位替换（不增长条目数），最终缓存内容收敛为“最后写入者”，不存在结构性错误，但上游查询次数与并发度成正比。等待合并（single-flight）是本分支独有的增强，见文末。
+v1.8.0 的 miss 路径没有请求合并：并发到达的冷/过期 miss 各自执行下游、各自竞争写入。由于 `TtlCache::insert_or_update` 是原位替换（不增长条目数），最终缓存内容收敛为“最后写入者”，不存在结构性错误，但上游查询次数与并发度成正比。v1.8.0 未引入 single-flight，并发冷 miss 仍各自取数。
 
 ### 4.6 ECS 作用域与缓存键
 
-main 上 cache 侧的 ECS 防护只发生在**键级别**（`key.rs:74-144`），写入前没有额外的 scope 复核：
+v1.8.0 中 cache 侧的 ECS 防护只发生在**键级别**（`key.rs:74-144`），写入前没有额外的 scope 复核：
 
 - `ecs_in_key: true`：请求当前携带的 ECS 摘要进入键，不同子网的应答天然分开。
 - `ecs_in_key: false`：键恒为无 ECS 维度；此时**任何**携带 ECS 的请求（客户端自带，或下游执行器注入的）的响应都会被写进全局键——不同子网的答案可能互相覆盖，形成跨客户端污染风险。
 
-main 的正确编排是把 `ecs_handler` 放在 `cache` 之前：upstream PR #426 之后，`ecs_handler` 在**链前**就剥离/合成请求 ECS（见 `oxidns-plugin-ecs-handler.md` §5），因此 cache 构建键时看到的已经是最终 EDNS 状态：
+v1.8.0 的正确编排是把 `ecs_handler` 放在 `cache` 之前：`ecs_handler` 在**链前**就剥离/合成请求 ECS（见 `oxidns-plugin-ecs-handler.md` §5），因此 cache 构建键时看到的已经是最终 EDNS 状态：
 
 - `forward=false`（默认）：客户端 ECS 在链前被剥掉，所有客户端共享无作用域键，`ecs_in_key` 关闭即可安全缓存。
 - `send`/`preset` 部署：链前合成的 ECS 对 cache 可见，需要 `ecs_in_key: true` 才能按子网分键。
 - `forward=true` 部署：客户端自带的 ECS 原样保留进 cache（`ecs_in_key: true` 时按 source_prefix 截断聚合）。
 
-把 cache 放在会注入请求 ECS 的执行器之后且 `ecs_in_key: false`，是 main 上实际存在的污染路径（没有插入时校验兜底）。
+把 cache 放在会注入请求 ECS 的执行器之后且 `ecs_in_key: false`，是 v1.8.0 中实际存在的污染路径（没有插入时校验兜底）。
 
 ### 4.7 stale 后台刷新
 
@@ -353,7 +353,7 @@ flowchart TD
 关键行为：
 
 - **触发条件与门控（PR #422）**：周期 dump 任务只在 `on_ready`（运行时成功激活）之后创建；每轮 `updated_keys.swap(0)`，低于 1024 时把计数加回去并跳过落盘（低写入负载最终仍会持久化）（`mod.rs:482-517`）。`destroy` 的最终 dump 要求 `persistence_ready && persistence_writable`；加载失败或未激活的候选实例都不会写 dump 文件。
-- **原子写**：临时文件名固定为 `<path>.tmp`，`sync_all` 后 `rename`（`persistence.rs:43-53`）。序列化在维护任务内同步完成，main 没有 `spawn_blocking` 也没有带 pid/序号的交错防护（分支特有方案见文末）。
+- **原子写**：临时文件名固定为 `<path>.tmp`，`sync_all` 后 `rename`（`persistence.rs:43-53`）。序列化在维护任务内同步完成，v1.8.0 没有 `spawn_blocking` 也没有带 pid/序号的交错防护（分支特有方案见文末）。
 - **启动加载预算**：文件 I/O 等待 5s（`LOAD_IO_TIMEOUT`，`persistence.rs:182`）；先 `fs::metadata` 校验必须是普通文件（拒绝 FIFO/设备，防止阻塞 worker），再读取；解码在改 map 之前完成（`persistence.rs:193-226`）。
 - **加载重建**：`cache_time` / `expire_at` / `last_access` 由“当前时间 - 年龄”反推，避免停机时间被算进 TTL（`persistence.rs:299-302`）。
 - **负缓存钳制**：加载时按 SOA/Answer 的协议上限重新收紧 TTL，并相应收紧 `remaining_ttl_ms`，防止旧 dump 携带超长负缓存（`mod.rs:1600-1626`、`persistence.rs:285-291`）。
@@ -401,6 +401,8 @@ flowchart TD
 | `cache_entry_count` | gauge | `plugin_tag` | 当前条目数 |
 
 `truncated` 用独立原子计数（`skip_truncated_total`），导出时与其他 reason 一起归入 `cache_skip_total`。计数全部是进程内 `Relaxed` 原子；`cache_entry_count` 从 `OnceLock<CacheMap>` 读取，未初始化时为 0。
+
+v1.8.0 新增测试 `cache_skip_total_emits_the_expected_reason_labels`（`mod.rs:1941`）：导出的 reason 标签集合被固定为 `truncated` / `no_ttl` / `incomplete_answer` / `low_positive_ttl`，其中 `incomplete_answer` 对应 `IncompleteAlias`（如裸 CNAME 不满足地址键）被拒写（`mod.rs:353-371`、`1562-1568`）。测试失败信息还提醒同步 WebUI 的标签映射（`webui/lib/metrics.ts`）与本地化文案——lazy stale-window 语义与该跳过原因在 v1.8.0 未变。
 
 ## 10. 配置
 
@@ -520,9 +522,9 @@ cargo test --lib cache
 
 ## 分支特有实现（未进 main）
 
-以下实现只存在于 `fix/code-review-priorities` 分支，main v1.7.1（`ad2046d3`）没有对应代码：
+以下实现只存在于 `fix/code-review-priorities` 分支，v1.8.0 没有对应代码：
 
-- **冷/过期 miss single-flight 合并**（`4c4cb1dc`、`659dcf15`）：leader/follower 模型 + `MissSingleFlightGuard`（`Drop` 时清理并 `notify_waiters`）、等待预算 `single_flight_wait_ms`（默认 5000ms，所有轮次共享）、leader 失败后的重新选举 `single_flight_max_rounds`（默认 3）、指标 `cache_single_flight_wait_total`；main 的 miss 路径没有任何请求合并。
-- **插入时 ECS 作用域校验**（`cc079fc7`）：写入前复核 `extract_any_ecs_scope(请求) == key.ecs_scope` 且响应未回显非零 scope，不满足则计入 `cache_skip_total{reason="ecs_scope_mismatch"}`；main 只有键级别的 `ecs_in_key`，没有插入时校验。
-- **dump 临时文件 pid + 序号交错防护**（`c3078f54`）：周期 dump 编码放 `spawn_blocking`，临时文件名 `<path>.<pid>.<seq>.tmp` 避免重载期新旧实例写同一临时文件；main 固定 `<path>.tmp` 且在维护任务内同步编码，交错防护由 on_ready 门控（候选实例不启动 dump 任务）承担。
-- **staged reload 下的缓存实例并存**：新旧实例各自持有独立 map、插件 API 路由进候选 hub；main 没有 staged reload，实例生命周期由 init/on_ready/destroy 直接管。
+- **冷/过期 miss single-flight 合并**（`4c4cb1dc`、`659dcf15`）：leader/follower 模型 + `MissSingleFlightGuard`（`Drop` 时清理并 `notify_waiters`）、等待预算 `single_flight_wait_ms`（默认 5000ms，所有轮次共享）、leader 失败后的重新选举 `single_flight_max_rounds`（默认 3）、指标 `cache_single_flight_wait_total`；v1.8.0 的 miss 路径没有任何请求合并。
+- **插入时 ECS 作用域校验**（`cc079fc7`）：写入前复核 `extract_any_ecs_scope(请求) == key.ecs_scope` 且响应未回显非零 scope，不满足则计入 `cache_skip_total{reason="ecs_scope_mismatch"}`；v1.8.0 只有键级别的 `ecs_in_key`，没有插入时校验。
+- **dump 临时文件 pid + 序号交错防护**（`c3078f54`）：周期 dump 编码放 `spawn_blocking`，临时文件名 `<path>.<pid>.<seq>.tmp` 避免重载期新旧实例写同一临时文件；v1.8.0 固定 `<path>.tmp` 且在维护任务内同步编码，交错防护由 on_ready 门控（候选实例不启动 dump 任务）承担。
+- **staged reload 下的缓存实例并存**：新旧实例各自持有独立 map、插件 API 路由进候选 hub；v1.8.0 没有 staged reload，实例生命周期由 init/on_ready/destroy 直接管。

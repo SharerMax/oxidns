@@ -2,9 +2,9 @@
 
 > 插件驱动的高性能 DNS 服务器 · Rust + Tokio 多线程运行时
 >
-> 基线:main v1.7.1(`ad2046d3`) · 同步日期:2026-11-14
+> 基线:上游 v1.8.0 分支(`8fbfdaf5`,2026-12-14) · 同步日期:2026-12-15
 >
-> 规模:`src/` 下 303 个 Rust 源文件 · 5 个 workspace crate
+> 规模:`src/` 下 305 个 Rust 源文件 · 5 个 workspace crate
 
 本目录由 `learning/oxidns-architecture.html` 拆分而来,按原页面的七个章节组织,保留全部表格、流程步骤与评审结论。流程图改用 Mermaid 重绘,便于在 Markdown 中阅读和 diff。
 
@@ -33,6 +33,6 @@
 
 - 本目录是学习材料,不是行为契约。代码、配置与测试始终是事实来源。
 - 更新内容时优先核对:`Cargo.toml` 特性图、`src/plugin/*/mod.rs` 注册目录、`src/build_info.rs`、`config*.yaml`,以及 `pr-doc/` 中的系列状态。
-- 与 `learning/issues.md` 的编号保持一致(当前为 ISSUE-001、ISSUE-002;ISSUE-002 已由上游 #422 修复)。
-- 评审与系列状态以 `pr-doc/` 为准:缓存系列四拆方案见 `pr-doc/pr-split-cache-hardening.md`,EDNS0 系列见 `pr-doc/pr-series-edns0.md`。系列提交凡已合入 main 的,正文按 main 描述;分支特有、尚未进 main 的实现统一在「分支特有(未进 main)」小节标注。
+- 与 `learning/issues.md` 的编号保持一致(当前待处理:ISSUE-001、ISSUE-003、ISSUE-005;ISSUE-002 已由上游 #422 修复;ISSUE-004、ISSUE-006–009 的修复仅在对应分支,未进入 v1.8.0)。
+- 评审与系列状态以 `pr-doc/` 为准:缓存系列四拆方案见 `pr-doc/pr-split-cache-hardening.md`,EDNS0 系列见 `pr-doc/pr-series-edns0.md`。系列提交凡已合入上游的,正文按上游 v1.8.0 描述;分支特有、尚未进上游 v1.8.0 的实现统一在「分支特有(未进上游 v1.8.0)」小节标注。
 - 原始 HTML 保留在 `learning/oxidns-architecture.html`,用于查看带样式的可视化版本;两者内容需同步维护。

@@ -1,6 +1,6 @@
 # OxiDNS `sequence` 插件实现解析
 
-> 分析基线：main v1.7.1（`ad2046d3`）· 2026-11-14。
+> 分析基线：上游 v1.8.0 分支（`8fbfdaf5`，2026-12-14）· 同步 2026-12-15。
 > 代码位置：`src/plugin/executor/sequence/`（`mod.rs` 609 行、`chain.rs` 1507 行，均含测试）。
 > 生态位概述见 `../oxidns-plugin.md` 第 7 节；本文是对 sequence 自身的完整展开。
 > 本文只描述当前代码实际行为；与文档/注释不一致之处集中在第 13 节。

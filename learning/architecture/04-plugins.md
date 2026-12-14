@@ -1,6 +1,6 @@
 # 插件目录
 
-> 基线:main v1.7.1(`ad2046d3`) · 2026-11-14
+> 基线:上游 v1.8.0 分支(`8fbfdaf5`,2026-12-14) · 同步日期:2026-12-15
 
 ## 插件组合机制
 
@@ -30,7 +30,7 @@
 | `http_server` | DoH(RFC 8484,HTTP/1.1 + h2,可选 h3 与 ALT-SVC)及 JSON API 模式;HttpDispatcher 按 URL path 分发到不同入口 | `server/http/mod.rs` |
 | `quic_server` | DoQ:QUIC 双向流,一流一查询 | `server/quic.rs` |
 
-## Matcher ×21
+## Matcher ×22
 
 `fn is_match(&mut DnsContext) -> bool`,支持 `!` 取反与 API 运行时覆盖。
 
@@ -40,6 +40,7 @@
 | `any_match` | 子表达式逻辑 OR | `any_match.rs` |
 | `client_ip` | 客户端 IP 匹配 CIDR 规则 / ip_set 提供者 | `client_ip.rs` |
 | `cname` | 响应 CNAME 目标匹配域名规则 | `cname.rs` |
+| `edns0opt` | 请求/响应 OPT 记录的 EDNS0 选项码存在性(`codes` + any/all + source) | `edns0opt.rs` |
 | `env` | 环境变量条件 | `env.rs` |
 | `has_cname` | 当前应答 answer 段包含 CNAME(不论请求 qtype 与响应 rcode) | `has_cname.rs` |
 | `has_resp` | 已存在响应 | `has_resp.rs` |
@@ -64,7 +65,7 @@
 |------|------|--------|
 | **解析与链路** | | |
 | `sequence` | 规则链引擎:matches → exec 指令流;内建 jump / goto / mark;支持子序列 | `executor/sequence/mod.rs` |
-| `forward` | 上游解析:单一上游或并发 fan-out + 选优模式 | `executor/forward/factory.rs` |
+| `forward` | 上游解析:单一上游或并发 fan-out + 选优模式;可选 `bogus_answer_ips` 应答 IP 过滤 | `executor/forward/factory.rs` |
 | `load_balance` | 多执行器按 round-robin(默认)/ random / weighted-random 择一执行 | `executor/load_balance/mod.rs` |
 | `fallback` | 主执行器失败/超时后启用备选 | `executor/fallback.rs` |
 | `cache` | 内存应答缓存:正/负缓存、lazy stale 兜底、去重后台刷新、持久化 | `executor/cache/mod.rs` |

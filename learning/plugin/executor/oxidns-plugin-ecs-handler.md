@@ -1,9 +1,9 @@
 # OxiDNS `ecs_handler` 插件实现解析
 
-> 分析基线：main v1.7.1（`ad2046d3`）· 2026-11-14，含 upstream PR #426（`afc23736`）的链前剥离语义。
+> 分析基线：上游 v1.8.0 分支（`8fbfdaf5`，2026-12-14）· 同步 2026-12-15，含 upstream PR #426（`afc23736`）的链前剥离语义。
 > 代码位置：`src/plugin/executor/ecs_handler.rs`（578 行，含测试；实现约 241 行）。
 > 关联模块：ECS 载荷模型在 `crates/proto/src/rdata/basic.rs`（`ClientSubnet`），IPv4-mapped 归一化在 `src/infra/network/ip.rs`，cache 的 ECS 键联动在 `src/plugin/executor/cache/key.rs`。
-> 本文只描述 main 实际行为；本分支（`fix/code-review-priorities`）独有的实现集中在文末「分支特有实现（未进 main）」一节，与文档/注释不一致之处集中在第 12 节。
+> 本文只描述 v1.8.0 实际行为；分支（`fix/code-review-priorities`）独有的实现集中在文末「分支特有实现（未进 main）」一节，与文档/注释不一致之处集中在第 12 节。
 
 ## 1. 插件定位
 
@@ -153,7 +153,7 @@ flowchart TD
 
 cache 是 ECS 语义的另一半：同一域名对不同子网可能返回不同应答（CDN 场景），所以缓存键必须感知 ECS，否则会出现**跨客户端污染**。
 
-cache 侧机制（main，`src/plugin/executor/cache/`）：
+cache 侧机制（v1.8.0，`src/plugin/executor/cache/`）：
 
 | 机制 | 位置 | 语义 |
 |---|---|---|
@@ -161,7 +161,7 @@ cache 侧机制（main，`src/plugin/executor/cache/`）：
 | `EcsScopeDigest` | `cache/key.rs:14-20` | `(family, source_prefix, scope_prefix, network_len, network[..])`——按 `source_prefix` 截断网络位的摘要 |
 | `build_cache_key` | `cache/key.rs:114-144` | `ecs_in_key=true` 时提取请求当前 ECS 摘要进键 |
 
-注意：main 的 cache **没有插入时的 scope 复核**（分支的 `ecs_scope_mismatch` 校验未进 main，见 `oxidns-plugin-cache.md` §4.6 与文末分支节）。防污染完全依赖"键级别正确 + 执行顺序正确"。
+注意：v1.8.0 的 cache **没有插入时的 scope 复核**（分支的 `ecs_scope_mismatch` 校验未进 v1.8.0，见 `oxidns-plugin-cache.md` §4.6 与文末分支节）。防污染完全依赖"键级别正确 + 执行顺序正确"。
 
 由此得出编排约束：
 
@@ -202,7 +202,7 @@ flowchart TD
 | `ecs_handler` | 出站 | 治理"发给上游"的 ECS | —— |
 | `client_ip_from_ecs` | 入站 | 把可信前端（默认仅环回）带来的 **完整主机前缀**（`/32`//`/128`）ECS 还原成 `DnsContext` 的客户端 IP（`client_ip_from_ecs.rs:56-97`） | 互补：它改"我是谁"，ecs_handler 改"我告诉上游我是谁"；注意它只认主机前缀，对 `/24` 这类子网前缀 ECS 不生效 |
 | DoH `edns_client_subnet` URL 参数 | 入站 | 解析为 `ClientSubnet` 插入请求 OPT（`src/plugin/server/http/entry.rs:234-280`） | 对 ecs_handler 而言等价于"客户端自带 ECS"，走 `forward` 分支 |
-| `forward_edns0opt` | 出站→响应 | 按 code 白名单把请求 OPT 选项回显到响应（main 上是独立插件，`src/plugin/executor/forward_edns0opt.rs`） | 与 ECS 无直接耦合，但若配置了 code 8（Subnet）会把 ECS 回显进响应——与 ecs_handler 的剥离语义叠加时，执行顺序决定最终结果 |
+| `forward_edns0opt` | 出站→响应 | 按 code 白名单把请求 OPT 选项回显到响应（v1.8.0 中是独立插件，`src/plugin/executor/forward_edns0opt.rs`） | 与 ECS 无直接耦合，但若配置了 code 8（Subnet）会把 ECS 回显进响应——与 ecs_handler 的剥离语义叠加时，执行顺序决定最终结果 |
 | `query_recorder` | 旁路 | 查询记录里捕获 ECS（`query_recorder/capture.rs:222`） | 只读；PR #426 后记录的是"链中当时刻"的状态——ecs_handler 上游时看到原始 ECS，下游时看到准备后的 ECS |
 
 典型组合（dnsmasq/stubby 前置场景）：前端把真实客户端 IP 放进 ECS → `client_ip_from_ecs` 还原为上下文客户端 IP 供 matcher 分流 → `ecs_handler send=true mask4=24` 用还原后的 IP 重新合成标准 ECS 发给上游（客户端 ECS 在链前已被剥掉，合成直接生效）。
@@ -267,12 +267,12 @@ flowchart TD
 2. **链后请求 EDNS 是"准备后"状态**（第 5 节）：链结束后请求里保留合成 ECS（或被保留的客户端 ECS），链后阶段（日志、包裹插件）读到的是改写后的 EDNS，不是客户端原始声明；需要原始状态请放在 ecs_handler 上游或使用 query_recorder。
 3. **`preset` 不校验与 `mask` 的匹配**：`preset` 为 IPv6 而 `mask6` 缺省 48——若期望 `mask4`/`mask6` 跟随 preset 书写的前缀（quick setup 场景），会得到默认值。
 4. **合成 ECS 的 `scope_prefix` 恒 0**：不会向上游表达"请勿回显更宽 scope"；上游若回显非零 scope，响应 ECS 会被本插件剥掉（`forwarded=false`）。
-5. **`cache` 之后的 ecs_handler 会导致跨子网污染**（第 7 节）：main 的 cache 没有插入时校验，缓存键在 cache 执行点构建；ecs_handler 排在其后时键里没有 ECS，子网相关答案进入共享键。`oxidns check` 的依赖树能看到顺序，但不会对"语义顺序"报警。
+5. **`cache` 之后的 ecs_handler 会导致跨子网污染**（第 7 节）：v1.8.0 的 cache 没有插入时校验，缓存键在 cache 执行点构建；ecs_handler 排在其后时键里没有 ECS，子网相关答案进入共享键。`oxidns check` 的依赖树能看到顺序，但不会对"语义顺序"报警。
 6. **两侧清理与 LIFO 收尾顺序的相互作用**：continuation 后处理按 LIFO 执行——**上游包裹插件的收尾最后执行**（见 `oxidns-plugin-sequence.md` §6，`chain.rs:1125` 测试）。ecs_handler 在链上游时，它的响应侧清理在所有下游包裹插件收尾**之后**运行，能兜底剥掉下游回显的 ECS；反过来，若回显类插件（如配置了 code 8 的 `forward_edns0opt`）排在 ecs_handler **上游**，其收尾在最后，可能把 ECS 重新写回响应，绕过清理。链返回 `Err` 时响应清理不执行（`?` 提前上抛）。
 
 ## 分支特有实现（未进 main）
 
-以下实现只存在于 `fix/code-review-priorities` 分支，main v1.7.1（`ad2046d3`）没有对应代码：
+以下实现只存在于 `fix/code-review-priorities` 分支，v1.8.0 没有对应代码：
 
-- **链后（chain-post）两侧清理**（`e23a1870`）：`forwarded=false` 时链结束后**同时剥离请求与响应**的 ECS，覆盖"非 IN 分支未处理的客户端 ECS（请求侧）、下游注入的 ECS、本插件合成的 ECS"三种残留来源。main（PR #426，`afc23736`）改为链前剥离 + 链后仅剥响应：客户端 ECS 在下游/上游执行期间就不可见，请求侧无需链后清理。本分支是在 main 旧语义（链前准备 + 链后两侧清理，请求侧靠 post 兜底）基础上的修正方向；上游最终选择了更彻底的链前方案。
+- **链后（chain-post）两侧清理**（`e23a1870`）：`forwarded=false` 时链结束后**同时剥离请求与响应**的 ECS，覆盖"非 IN 分支未处理的客户端 ECS（请求侧）、下游注入的 ECS、本插件合成的 ECS"三种残留来源。v1.8.0（PR #426，`afc23736`）改为链前剥离 + 链后仅剥响应：客户端 ECS 在下游/上游执行期间就不可见，请求侧无需链后清理。本分支是在 main 旧语义（链前准备 + 链后两侧清理，请求侧靠 post 兜底）基础上的修正方向；上游最终选择了更彻底的链前方案。
 - 分支笔记中"合成 ECS 后链中可见性探测桩（`EcsProbe`）+ 链后两侧清理回归测试"（如 `test_ecs_handler_send_inserts_ecs_mid_chain_and_strips_both_after`、`test_ecs_handler_strips_unforwarded_client_ecs_from_non_in_request`）与"窄化合成条目剥离"的提案随 chain-post 方案一起仅存于分支。

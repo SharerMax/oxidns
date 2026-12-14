@@ -1,7 +1,7 @@
 # OxiDNS 问题记录
 
 > 用途：记录代码评审与实现分析中发现、但未随当次改动修复的问题，作为后续独立改动的输入。
-> 基线：main v1.7.1（`ad2046d3`，2026-11-14）；涉及分支特有状态或历史基线的核查会单独注明。
+> 基线：上游 v1.8.0 分支（`8fbfdaf5`，2026-12-14）· 同步 2026-12-15；涉及分支特有状态或历史基线的核查会单独注明。
 > 约定：每条问题记录现象、证据、当前覆盖、影响、复现方式和建议方案；修复后保留条目并更新状态，不删除历史。
 
 ## 索引
@@ -11,12 +11,12 @@
 | ISSUE-001 | 消息编解码失去第三方差分校验 | 中 | 待处理 |
 | ISSUE-002 | 重载失败回滚时缓存 dump 被候选实例覆盖 | 高 | 已修复（上游） |
 | ISSUE-003 | dynamic_domain_set 测试并行运行时全局 API 路由竞争 | 中 | 待处理 |
-| ISSUE-004 | 集成测试并行运行时挂起（过时失败用例泄漏运行时所致） | 中 | 已定位并修复（随 PR-1 `7e9f7d13`） |
+| ISSUE-004 | 集成测试并行运行时挂起（过时失败用例泄漏运行时所致） | 中 | 已定位并修复（随 PR-1 `7e9f7d13`，分支特有） |
 | ISSUE-005 | `task_center_restarts_scheduler_after_runtime_replacement` 偶发 Unavailable 导致 CI 失败 | 低 | 待处理（既有 flake，与 forward 改动无关） |
-| ISSUE-006 | count-based eviction 后 `records.id` 被复用 | 中 | 已修复（`e1a99d80`，`feat/query-recorder-retention-size`） |
-| ISSUE-007 | 已驱逐但仍在 tail/SSE 可见的记录详情 404 | 中 | 已修复（`12c8286e`） |
-| ISSUE-008 | `batch_size > 1000` 时 `retention_size` 超额增长 | 中 | 已修复（`cbf66fb2`） |
-| ISSUE-009 | `KeepNewest` 每次 flush 重建 retained ID 集合 / O(cap) 扫描 | 中 | 已修复（`31bc9019`,取代 `bf5012fd`.KeepNewest) |
+| ISSUE-006 | count-based eviction 后 `records.id` 被复用 | 中 | 已修复（分支 `feat/query-recorder-retention-size` `e1a99d80`；未进入 v1.8.0） |
+| ISSUE-007 | 已驱逐但仍在 tail/SSE 可见的记录详情 404 | 中 | 已修复（分支 `feat/query-recorder-retention-size` `12c8286e`；未进入 v1.8.0） |
+| ISSUE-008 | `batch_size > 1000` 时 `retention_size` 超额增长 | 中 | 已修复（分支 `feat/query-recorder-retention-size` `cbf66fb2`；未进入 v1.8.0） |
+| ISSUE-009 | `KeepNewest` 每次 flush 重建 retained ID 集合 / O(cap) 扫描 | 中 | 已修复（分支 `feat/query-recorder-retention-size` `31bc9019`,取代 `bf5012fd`.KeepNewest；未进入 v1.8.0) |
 
 ---
 
@@ -24,7 +24,7 @@
 
 **级别**：中（不影响当前请求路径，但削弱 wire 格式回归防线）
 **发现方式**：核对 `AGENTS.md` 与 `docs/ai/testing-strategy.md` 的测试矩阵时，发现文档引用的测试文件已不存在
-**状态**：待处理（main v1.7.1 复核仍成立：无 hickory 引用、无外部字节 fixture；文档引用已在 `d69c5cd1` 修正，覆盖缺口未补）
+**状态**：待处理（v1.8.0 复核仍成立：无 hickory 引用、无外部字节 fixture；文档引用已在 `d69c5cd1` 修正，覆盖缺口未补）
 
 ### 1. 现象
 
@@ -50,7 +50,7 @@
 
 ### 3. 当前覆盖
 
-`cargo test -p oxidns-proto` → **82 个测试函数**（main v1.7.1，`#[test]`/`#[tokio::test]` 计数；取证时基线为 74 passed），覆盖形态为：
+`cargo test -p oxidns-proto` → **82 个测试函数**（v1.8.0，`#[test]`/`#[tokio::test]` 计数；取证时基线为 74 passed），覆盖形态为：
 
 - `wire::codec::tests::message_roundtrip_matrix_covers_common_layouts`——查询/响应/带 EDNS/多 section 的回环；
 - `wire::codec::tests::decode_message_rejects_invalid_wire_matrix`——短头、尾部垃圾、重复 OPT 等畸形报文拒绝；
@@ -77,7 +77,7 @@ DNS 是跨实现协议，真实对端是 `dig`、Unbound、BIND、Windows stub r
 ```bash
 # 证明当前没有任何第三方实现参与校验
 grep -ri hickory --include=Cargo.toml --include=Cargo.lock .
-cargo test -p oxidns-proto          # 全部自洽（main 上 82 个测试函数）
+cargo test -p oxidns-proto          # 全部自洽（v1.8.0 上 82 个测试函数）
 git show 38ce2436 --stat            # 被删除的差分测试
 ```
 
@@ -96,7 +96,7 @@ git show 38ce2436 --stat            # 被删除的差分测试
 ### 7. 关联
 
 - 文档漂移已修复：`d69c5cd1`（`AGENTS.md`、`docs/ai/testing-strategy.md`、`docs/ai/change-impact-matrix.md` 中原引用已替换为 `cargo test -p oxidns-proto` 与 `crates/proto/src/wire/`）。
-- 相关代码：`crates/proto/src/wire/codec.rs`、`crates/proto/src/wire/compression.rs`、`crates/proto/src/wire/rdata/`；main 上指针环检测已经过 O(1) 化（#432 `75d3e4ab`）与判定收紧（`83153730`）两次加固，但仍是自洽验证。
+- 相关代码：`crates/proto/src/wire/codec.rs`、`crates/proto/src/wire/compression.rs`、`crates/proto/src/wire/rdata/`；v1.8.0 上指针环检测已经过 O(1) 化（#432 `75d3e4ab`）与判定收紧（`83153730`）两次加固，但仍是自洽验证。
 - 相关流程：`docs/ai/testing-strategy.md` 的 DNS Correctness Rules、`docs/ai/performance.md` 的请求热路径约束（wire 解码处于热路径，修复时不得引入每包分配）。
 
 ---
@@ -105,7 +105,7 @@ git show 38ce2436 --stat            # 被删除的差分测试
 
 **级别**：高（一次失败重载即可清空数千条持久缓存，但不影响进程继续服务）
 **发现方式**：核查上游 issue [#403](https://github.com/svenshi/oxidns/issues/403)，并在 `fix/cache-hardening` 分支复核代码路径
-**状态**：已修复（上游 `1992c8f9` / PR #422，已进 main）；本条记录的证据取自修复前的历史基线 `871f8da3`，仅作存档
+**状态**：已修复（上游 `1992c8f9` / PR #422，已进 main 且 v1.8.0 复核仍含）；本条记录的证据取自修复前的历史基线 `871f8da3`，仅作存档
 
 ### 1. 现象
 
@@ -229,9 +229,10 @@ plugins:
 
 遗留影响（本仓库侧）：
 
-- `fix/cache-hardening` @ `770f51a0` 的基线是 `871f8da3`，**不含**该修复：`git merge-base --is-ancestor 1992c8f9 archive/cache-hardening` 返回非 0。该分支已于 2026-11-11 删除（本地与 fork），提交以标签 `archive/cache-hardening` 归档；缓存子 PR 一律从 main（当前 v1.7.1 `ad2046d3`）新建分支再 cherry-pick，避免重新引入 #403。
-- 拆分方案与冲突预期见 `pr-doc/pr-split-cache-hardening.md`；与 #422 重叠的缓存子 PR（P1/P3/P4）出 PR 前需按 main 现状重放差异面。
+- `fix/cache-hardening` @ `770f51a0` 的基线是 `871f8da3`，**不含**该修复：`git merge-base --is-ancestor 1992c8f9 archive/cache-hardening` 返回非 0。该分支已于 2026-11-11 删除（本地与 fork），提交以标签 `archive/cache-hardening` 归档；缓存子 PR 一律从上游 v1.8.0（当前基线 `8fbfdaf5`）新建分支再 cherry-pick，避免重新引入 #403。
+- 拆分方案与冲突预期见 `pr-doc/pr-split-cache-hardening.md`；与 #422 重叠的缓存子 PR（P1/P3/P4）出 PR 前需按 v1.8.0 现状重放差异面。
 - 相关约束路径已随文档站点重构迁移：`docs/ai/performance.md`、`docs/ai/operations-runbook.md`。
+- v1.8.0 复核（2026-12-15）：`1992c8f9` 仍是当前基线祖先，三个回归用例仍在（`src/app.rs:455`、`src/app/bootstrap.rs:140`、`src/plugin/registry/tests.rs:722`），修复未被后续重构回退。
 
 ---
 
@@ -239,7 +240,7 @@ plugins:
 
 **级别**：中（仅影响 `cargo test` 本地/CI 稳定性，不影响运行时行为；但会让质量门随机变红，掩盖真实回归）
 **发现方式**：在 `feat/provider-degraded-startup` 上跑 `cargo test --lib provider` 时随机失败；stash 改动后在基线 `ad2046d3`（main v1.7.1）上以同过滤器复现，且每次失败的用例集不同，确认为与改动无关的预先存在问题
-**状态**：待处理
+**状态**：待处理（v1.8.0 复核仍成立：13 个用例仍用固定 tag `"learned"` 且未获取 `global_api_test_guard`）
 
 ### 1. 现象
 
@@ -256,8 +257,8 @@ backend should start: Plugin("duplicate API route registered: GET /plugins/learn
 
 三件事叠加：
 
-1. **固定 tag**：`dynamic_domain_set/tests.rs` 的所有用例都用固定 tag `"learned"`（tests.rs 第 94、123、166、199、227、262、294、328、354、432 行等），backend 启动时经 `register_plugin_api!`（`src/plugin/provider/dynamic_domain_set/api.rs:173`）注册 `GET/POST/DELETE /plugins/learned/rules` 与 `POST /plugins/learned/rules/clear`。
-2. **全局注册表**：`register_plugin_api!` 的实现（`src/api/macros.rs:13`）在 `global_api_register()` 非空时把路由注册进**当前安装的全局 hub**，而 `ApiHub::register_route`（`src/api/hub.rs:354`）对重复路由返回 `Err("duplicate API route registered: ...")`。
+1. **固定 tag**：`dynamic_domain_set/tests.rs` 的所有用例都用固定 tag `"learned"`（tests.rs 第 94、123、166、199、227、262、294、328、354、432 行等），backend 启动时经 `register_plugin_api!`（`src/plugin/provider/dynamic_domain_set/api.rs:174`）注册 `GET/POST/DELETE /plugins/learned/rules` 与 `POST /plugins/learned/rules/clear`。
+2. **全局注册表**：`register_plugin_api!` 的实现（`src/api/macros.rs:13`）在 `global_api_register()` 非空时把路由注册进**当前安装的全局 hub**，而 `ApiHub::register_route`（`src/api/hub.rs:360`）对重复路由返回 `Err("duplicate API route registered: ...")`。
 3. **缺少序列化护栏**：仓库已提供 `global_api_test_guard()`（`src/api/global.rs:43`，静态 tokio Mutex）专门用于序列化"触碰全局 API 状态"的测试，`api/tests.rs`、`plugin/registry/tests.rs`、`plugin/provider/mod.rs` 的相关用例都在用；但 `dynamic_domain_set/tests.rs` **没有获取该 guard**。
 
 于是当并行测试中有其他测试恰好 `install_global_api`（runtime-control、registry、api 等测试），dynamic_domain_set 用例在护栏之外读到非空全局 register，把 `/plugins/learned/rules` 注册进**别人的 hub**；两个 dynamic_domain_set 用例同时运行时，第二个在同一 hub 上撞出重复路由，`backend should start` 断言失败。谁在时序上吃亏完全随机。
@@ -286,6 +287,8 @@ cargo test --lib plugin::provider::dynamic_domain_set   # 单独跑则稳定通�
 
 三次报错均为 `backend should start: Plugin("duplicate API route registered: GET /plugins/learned/rules")`，失败用例集每次漂移；单过滤器 `plugin::provider::dynamic_domain_set` 重跑则稳定通过（13 passed）。复现稳定，与负载/时序相关。
 
+**v1.8.0 复核**（2026-12-15，代码 = `8fbfdaf5`）：`tests.rs` 仍为 13 个测试函数、全部使用固定 tag `"learned"`，仍无 `global_api_test_guard`；`tests.rs:97`、`api.rs:174`、`api/hub.rs:360` 与上述失败路径一致，问题仍存在（本次仅核对源码，未重跑并行测试）。
+
 ### 5. 建议方案
 
 **最小修（推荐）**：`dynamic_domain_set/tests.rs` 的每个用例开头加 `let _guard = crate::api::global_api_test_guard().await;`，与 `plugin/registry/tests.rs`、`api/tests.rs` 的既有约定对齐。代价是这批用例串行，但它们都是轻量文件用例，串行开销可忽略。
@@ -309,7 +312,7 @@ cargo test --lib plugin::provider::dynamic_domain_set   # 单独跑则稳定通�
 
 **级别**：中（不影响运行时；整包 `cargo test --test plugin_integration` 并行模式下整批挂起，拖垮质量门）
 **发现方式**：在 `feat/provider-degraded-startup` / `feat/provider-degraded-api` 上验证 PR-1/PR-2 时，整包并行运行两次均挂起；串行重跑全部通过
-**状态**：已定位并修复（随 PR-1 的用例语义对齐提交 `7e9f7d13` 消除；见 §7）
+**状态**：已定位并修复（随 PR-1 的用例语义对齐提交 `7e9f7d13` 消除，仅存在于 PR-1 分支；见 §7）
 
 ### 1. 现象
 
@@ -334,7 +337,7 @@ PR-1 翻转了默认行为：geoip selector 无匹配时 `plugin::init` 由"失�
 
 1. `plugin::init` 成功返回，运行时已**激活**并注册为全局 current_runtime（含 providers、outbound、metrics 源等全局状态）；
 2. 测试线程在 `expect_err` 处 panic，用例中止——**该运行时永远不会被 destroy**；
-3. 泄漏的运行时污染后续并行用例共享的全局状态，后续走 `plugin::init` 的用例在测试串行化护栏（`enable_runtime_test_serialization`，plugin_integration.rs:60-61）上排队异常，表现为整批挂起。panic 与挂起之间的精确传播路径（哪一步阻塞）尚未逐帧定位，但"移除过时用例 panic ↔ 挂起消失"在 4 次对照运行中稳定成立。
+3. 泄漏的运行时污染后续并行用例共享的全局状态，后续走 `plugin::init` 的用例在测试串行化护栏（`enable_runtime_test_serialization`，plugin_integration.rs:61）上排队异常，表现为整批挂起。panic 与挂起之间的精确传播路径（哪一步阻塞）尚未逐帧定位，但"移除过时用例 panic ↔ 挂起消失"在 4 次对照运行中稳定成立。
 
 ### 4. 影响与复现
 
@@ -359,7 +362,9 @@ cargo test --test plugin_integration -- --test-threads=1   # 串行：也会失�
 
 ### 7. 状态
 
-已修复。若后续再出现无 FAILED 前导的并行挂起，再按原假设（锁序）重启排查；届时先采集线程栈。
+已修复（分支特有）。若后续再出现无 FAILED 前导的并行挂起，再按原假设（锁序）重启排查；届时先采集线程栈。
+
+**v1.8.0 复核**（2026-12-15，代码 = `8fbfdaf5`）：`7e9f7d13` 仅在 PR-1 分支，未进入 v1.8.0；v1.8.0 未包含 rule-file 降级语义，`tests/plugin_integration.rs:4499` 的 `test_geo_provider_failure_paths_are_reported` 仍按 `expect_err` 断言且 `plugin::init` 在激活前失败，不会触发该泄漏挂起。基线本身不受此问题影响。
 
 ---
 
@@ -367,7 +372,7 @@ cargo test --test plugin_integration -- --test-threads=1   # 串行：也会失�
 
 **级别**：低（不影响运行时与请求路径；仅测试时序敏感，CI 偶发红）
 **发现方式**：`feat/forward-bogus-answers` 的 CI job "Test bundles (minimal / standard)" 报该用例 FAILED；本地无法复现。
-**状态**：待处理（既有 flake，已确认与本次 forward 改动无关）
+**状态**：待处理（既有 flake，已确认与本次 forward 改动无关；v1.8.0 复核仍成立）
 
 ### 1. 现象
 
@@ -389,10 +394,11 @@ test result: FAILED. 799 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
 - **本地 bundle 复核**：minimal `cargo test --no-default-features --features minimal --lib` 连跑 3 次（801 passed / 0 failed）；standard 连跑 3 次（1180 passed / 0 failed）；单独重复该用例 5 次均通过——本地 Windows 无法复现。
 - **历史**：该文件最近相关提交 `2ac5c5ee fix(tests): improve scheduler yield handling for slower platforms`，说明此测试本就因时序敏感被专门修过一次（现有 `wait_until` 里加了 1ms sleep 帮助较慢平台的线程唤醒）。
 - 结论：CI Linux 偶发的 scheduler 重建时序问题，属既有 flake，非本次改动引入。
+- **v1.8.0 复核**（2026-12-15，代码 = `8fbfdaf5`）：测试仍在（`src/infra/task.rs:2355-2385`），仍直接 `assert_eq!(started_run_id(handle.trigger().await), 1)`，没有对 `Unavailable` 的重试；`started_run_id`（`1219-1224`）与 `ManagedTaskHandle::trigger`（`614-624`）逻辑未变。未在 Linux CI 上复跑，flake 仍待处理。
 
 ### 3. 根因
 
-测试流程：`TaskCenter::new()` 在第一个 runtime 里创建 → drop 第一个 runtime → 在第二个 runtime 里 `spawn_fixed` 后立即 `handle.trigger()`（`src/infra/task.rs:2354-2385`）。
+测试流程：`TaskCenter::new()` 在第一个 runtime 里创建 → drop 第一个 runtime → 在第二个 runtime 里 `spawn_fixed` 后立即 `handle.trigger()`（`src/infra/task.rs:2355-2385`）。
 
 - `ManagedTaskHandle::trigger()`（`task.rs:614-624`）在 `try_send` 失败或 oneshot 关闭时返回 `TriggerOutcome::Unavailable`；scheduler 在 runtime 替换后尚未完成重启时即处于该状态。
 - 测试用 `started_run_id()`（`task.rs:1219-1224`）对 trigger 结果直接断言，拿到 `Unavailable` 就 `panic!("expected started outcome, got {other:?}")`，**没有重试**。
@@ -420,7 +426,7 @@ test result: FAILED. 799 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
 
 **级别**：中（不影响 DNS 请求路径，但破坏 SSE/WebUI 的 id 语义与详情定位）
 **发现方式**：`feat/query-recorder-retention-size` 评审；`retention_size: 1` 场景推演
-**状态**：已修复（`e1a99d80`），保留条目作为 review 历史
+**状态**：已修复（`e1a99d80`，分支 `feat/query-recorder-retention-size`；保留条目作为 review 历史）；v1.8.0 复核：修复未进入 v1.8.0，v1.8.0 无 `retention_size` 配置，但 v2 schema 的 `records.id` 仍隐式分配，expiry/clear 删除当前最大 id 后仍有同类复用风险
 
 ### 1. 现象
 
@@ -444,13 +450,15 @@ id 空间破坏发生在后台 writer，不影响请求延迟；影响调试/检
 
 `persistence.rs::insert_batch` 用既有 `meta` 表持久化 `last_record_id`，显式 `checked_add(1)` 写入 `records.id`，同事务 upsert 高水位；`MAX(records.id)` 仅作旧表兜底。等价于应用层 `AUTOINCREMENT`，不改表结构、不 bump `SCHEMA_VERSION`。回归用例 `count_eviction_never_reuses_record_ids`。已修复。
 
+**v1.8.0 复核**（2026-12-15，代码 = `8fbfdaf5`）：该修复仅在分支 `feat/query-recorder-retention-size`（本地已并入 `dev` `540653c8`），未进入 v1.8.0。v1.8.0 的 query_recorder 已重构为 v2 schema 且没有 `retention_size` 配置；`src/plugin/executor/query_recorder/schema.rs` 中 `records.id INTEGER PRIMARY KEY` 仍无 `AUTOINCREMENT`，`persistence.rs::insert_batch` 仍省略 id 由 SQLite 隐式分配、`meta` 中无 `last_record_id` 高水位。因此本条修复状态保留在分支语境，v1.8.0 基线上 expiry/clear 删除当前最大 id 后仍可能复用 id。
+
 ---
 
 ## ISSUE-007 已驱逐但仍在 tail/SSE 可见的记录详情 404
 
 **级别**：中（`retention_size: 1` 推荐的"内存 tail 调试模式"下无法检查点击的行）
 **发现方式**：ISSUE-006 修复后评审下游表现
-**状态**：已修复（`12c8286e`）
+**状态**：已修复（`12c8286e`，分支 `feat/query-recorder-retention-size`；未进入 v1.8.0）
 
 ### 1. 现象
 
@@ -469,13 +477,15 @@ id 空间破坏发生在后台 writer，不影响请求延迟；影响调试/检
 
 `load_record_detail` 在 SQLite miss 时回退到 per-tag in-memory tail，按 id（newest 优先）克隆完整详情；SQLite 有行时仍以 DB 为真源。`ClearHistory` 清 tail 后不再回退，ISSUE-006 的单调 id 保证 id 不指向其他请求。未改前端。回归用例 `test_query_recorder_tail_detail_fallback_after_retention_eviction`。已修复。
 
+**v1.8.0 复核**（2026-12-15，代码 = `8fbfdaf5`）：该修复仅在分支 `feat/query-recorder-retention-size`，未进入 v1.8.0。v1.8.0 的 `load_record_detail`（`src/plugin/executor/query_recorder/store.rs:655`）仍只查 SQLite，miss 直接返回 `None`，无 in-memory tail 回退；v1.8.0 虽无 `retention_size`，但 expiry cleanup 删除仍留在 tail/SSE 中的旧记录时同样会出现“看得到但详情 404”。基线仍受影响。
+
 ---
 
 ## ISSUE-008 `batch_size > 1000` 时 `retention_size` 超额增长
 
 **级别**：中（使配置上限在大 write batch 下短期失效）
 **发现方式**：`feat/query-recorder-retention-size` 评审，`resolve_config` 接受 `batch_size > CLEANUP_BATCH_SIZE`
-**状态**：已修复（`cbf66fb2`），中英文档同步
+**状态**：已修复（`cbf66fb2`，分支 `feat/query-recorder-retention-size`），中英文档同步；未进入 v1.8.0
 
 ### 1. 现象
 
@@ -493,13 +503,15 @@ id 空间破坏发生在后台 writer，不影响请求延迟；影响调试/检
 
 `flush_pending_coordinated` 传入本批实际写入条数；`enforce_size_limit` 最多执行 `ceil(wrote_records / 1000)` 个有界删除批次，每轮重算 excess，有删除才做 PASSIVE checkpoint。批次数与写入量同阶，无超额时不取写锁。回归用例 `test_query_recorder_retention_size_keeps_pace_with_large_batch`。website zh/en 生效时机说明同步更正。已修复。
 
+**v1.8.0 复核**（2026-12-15，代码 = `8fbfdaf5`）：该修复仅在分支 `feat/query-recorder-retention-size`，未进入 v1.8.0；v1.8.0 的 query_recorder 没有 `retention_size` 配置（仅 `retention_days` 期限清理），本条不适用于 v1.8.0 基线。
+
 ---
 
 ## ISSUE-009 `KeepNewest` 每次 flush 重建 retained ID 集合 / O(cap) 扫描
 
 **级别**：中（小批写入 + 已接近大 `retention_size` 时严重放大每次 flush 的数据库工作）
 **发现方式**：`feat/query-recorder-retention-size` 评审，SQLite query plan + VM-operation reproduction
-**状态**：已修复（`31bc9019`；取代 `bf5012fd`.KeepNewest 中间态）
+**状态**：已修复（`31bc9019`；取代 `bf5012fd`.KeepNewest 中间态；分支 `feat/query-recorder-retention-size`，未进入 v1.8.0）
 
 ### 1. 现象
 
@@ -536,3 +548,5 @@ SQLite query plan 显示 `LIST SUBQUERY`.materialization + scan retained `record
 ### 5. 复现与验证
 
 SQLite `EXPLAIN QUERY PLAN`.确认 `Oldest(N)`.只 `ORDER BY created_at_ms,id LIMIT N`,无 `NOT IN`,无 `OFFSET`,不物化 retained IDs.`query_recorder`.测试 `record_count_tracks_inserts_and_deletes`,`count_retention_scope_deletes_oldest_records`,`size_retention_cleanup_trims_to_limit_and_keeps_newest`,`size_and_time_thresholds_combine_in_one_cleanup_pass`,`test_query_recorder_retention_size_keeps_pace_with_large_batch`.和全量门禁通过。未在 repo 测试中硬编码"15 million VM operations",但 query-shape reproduction 指向该开销，源码终态已移除对应查询。
+
+**v1.8.0 复核**（2026-12-15，代码 = `8fbfdaf5`）：该修复仅在分支 `feat/query-recorder-retention-size`，未进入 v1.8.0；v1.8.0 的 query_recorder v2 既无 `retention_size` 也无 `KeepNewest`/`CleanupScope::Oldest` 路径（清理按 `retention_days` 期限执行），本条不适用于 v1.8.0 基线。

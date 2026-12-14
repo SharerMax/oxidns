@@ -1,6 +1,6 @@
 # 总览
 
-> 基线:main v1.7.1(`ad2046d3`) · 2026-11-14
+> 基线:上游 v1.8.0 分支(`8fbfdaf5`,2026-12-14) · 同步日期:2026-12-15
 
 ## 核心请求路径
 
@@ -19,9 +19,9 @@ flowchart LR
 
 | 指标 | 数值 | 说明 |
 |------|------|------|
-| Rust 源文件(`src/`) | 303 | 不含 `crates/` 下配套 crate |
+| Rust 源文件(`src/`) | 305 | 不含 `crates/` 下配套 crate |
 | Workspace crate | 5 | 主程序 + proto / macros / zoneparser / ripset |
-| 内置插件类型 | 68 | server 4 · matcher 21 · executor 37 · provider 6 |
+| 内置插件类型 | 69 | server 4 · matcher 22 · executor 37 · provider 6 |
 | 入站协议 | 6 | UDP · TCP · DoT · DoH · DoH3 · DoQ |
 
 ## Workspace 组成

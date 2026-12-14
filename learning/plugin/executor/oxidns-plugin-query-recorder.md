@@ -1,9 +1,9 @@
 # OxiDNS `query_recorder` 插件实现解析
 
-> 分析基线：main v1.7.1（`ad2046d3`）· 2026-11-22。
+> 分析基线：上游 v1.8.0 分支（`8fbfdaf5`，2026-12-14）· 同步 2026-12-15。
 > 代码位置：`src/plugin/executor/query_recorder/`，执行路径采集依赖 `src/core/context.rs` 的 `ExecutionPath` 与 sequence 链的 `_sequence-step-recording` 埋点。
-> 本文只描述 main 实际行为，行号均指源码文件。
-> 附：`feat/query-recorder-retention-size` 分支在本文基线之上新增的 `retention_size`、id 高水位、tail 详情回退与大批次收敛，集中记于第 14 节，不改写上面的 main 基线分析。
+> 本文只描述上游 v1.8.0 分支实际行为，行号均指源码文件。
+> 附：`feat/query-recorder-retention-size` 分支在本文基线之上新增的 `retention_size`、id 高水位、tail 详情回退与大批次收敛，集中记于第 14 节，不改写上面的 v1.8.0 基线分析。
 
 ## 1. 插件定位
 
@@ -49,7 +49,7 @@
 | `capture.rs` | 399 | `PendingRecord::take_to_record`：Message → JSON 快照（Question/RR/EDNS/执行路径） |
 | `payload.rs` | 231 | 版本化快照编码（RAW/ZLIB）与严格解码校验 |
 | `api.rs` | 913 | 11 个管理端点注册、查询参数解析、SSE 流、读并发闸门 |
-| `tests.rs` / `v2_tests.rs` | 2100+ / 640+ | 行为测试、统计正确性、空间回收、共享字典、schema 隔离、基准 |
+| `tests.rs` / `v2_tests.rs` | 2172 / 767 | 行为测试、统计正确性、空间回收、共享字典、schema 隔离、基准 |
 | `fixtures/v1.sql` | 79 | v1 表结构样本（仅用于测试验证 v1 隔离，永不迁移） |
 
 运行时结构：
@@ -104,7 +104,7 @@ sequenceDiagram
     Note over D: matcher/executor 事件追加到 execution_path<br/>(需 _sequence-step-recording feature)
     D-->>R: Result<ExecStep> + 可能的 response
     R->>R: 组装 PendingRecord<br/>(响应克隆/耗时/错误/路径切片)
-    R->>W: queue_tx.try_send(Insert)<br/>非阻塞; 满则 dropped_total++ + warn
+    R->>W: queue_tx.try_send Insert 非阻塞, 满则 dropped_total 自增并 warn
     R-->>Seq: 原样返回 result (不改动)
     Seq-->>C: 最终响应
 ```
@@ -148,7 +148,7 @@ flowchart TD
 - **批量阈值 + 定时兜底**：攒够 `batch_size`（默认 256）立即落库；不足则由 `recv_timeout` 超时（默认 200ms）触发 flush——低流量时记录延迟上限就是一个 flush 间隔。
 - **flush 的锁序**：先 `prepare_pending`（纯 CPU：JSON 快照 + SHA-256 指纹 + 可选 zlib），再拿协调器 `read_access`（共享，允许同库其它 recorder 同时 flush 各自连接）+ `writer` Mutex（同一文件写入串行）（`store.rs:244-257`）。
 - **先提交、后广播**：`flush_prepared` 先 `tx.commit()`，再更新内存尾缓冲与 broadcast（`store.rs:259-287`）——SSE 订阅者与 `/stream?tail=N` 回放只会看到已提交行，不会出现「推送了但查不到」的窗口。
-- **Cleanup/ClearHistory 复用同一条队列**：`backend.cleanup()` 用阻塞 `send` 投递命令并同步等回信（`backend.rs:279-301`）。队列满时清理命令排队等待而不是被跳过（有专门测试 `tests.rs:774`）；命令处理前会先 flush 手头 pending，保证清理判定基于最新数据。清理失败只回信错误，writer 继续运转（`tests.rs:734`）。
+- **Cleanup/ClearHistory 复用同一条队列**：`backend.cleanup()` 用阻塞 `send` 投递命令并同步等回信（`backend.rs:279-301`）。队列满时清理命令排队等待而不是被跳过（有专门测试 `tests.rs:781`）；命令处理前会先 flush 手头 pending，保证清理判定基于最新数据。清理失败只回信错误，writer 继续运转（`tests.rs:741`）。
 - **丢包可观测**：`try_send` 失败（队列满）时 `dropped_total.fetch_add(1)` + `warn!`（`backend.rs:269-277`）。记录是尽力而为的，过载时优先保住 DNS 服务。
 
 ## 6. v2 存储模型
@@ -292,7 +292,7 @@ flowchart TD
 - **WAL 增长受控**是整段设计的主线：大批量 DELETE 的事务日志会让 WAL 接近被删数据体量，所以「每批删除 → 观察 WAL 峰值 → `wal_checkpoint(TRUNCATE)`」循环推进；`incremental_vacuum` 同样分批并在批间截断 WAL（`store.rs:507-535`），避免「主文件变小、WAL 峰值失控」。日志字段专门记录 `wal_bytes_peak`。
 - **删除与字典回收同事务**：字典条目只有在其下无任何 records 引用时才删（`NOT EXISTS`），事务化保证失败批次不留孤儿（`store.rs:302-359`）。
 - **部分清空的一致性**：clear_history 在每批可失败的 checkpoint 之前先清内存尾缓冲，保证「部分成功」时 SSE/内存回放不会宣称数据库里已不存在的行（`store.rs:413-430`，专门测试 `store.rs:1620`）。
-- **旧库迁移一次性完成**：`auto_vacuum=0` 的库（含 v1 时代遗留）在首次回收时迁移到 INCREMENTAL 并 VACUUM 重写；迁移后校验模式确已生效（`store.rs:458-484`，测试 `tests.rs:573/605`）。
+- **旧库迁移一次性完成**：`auto_vacuum=0` 的库（含 v1 时代遗留）在首次回收时迁移到 INCREMENTAL 并 VACUUM 重写；迁移后校验模式确已生效（`store.rs:458-484`，测试 `tests.rs:578/610`）。
 - **进度防御**：回收后若 freelist 非零、或页数没有下降、或 incremental_vacuum 一轮无进展，直接报错——宁可失败也不静默假回收。
 
 ## 9. 管理 API
@@ -328,12 +328,12 @@ flowchart TD
     T --> B["broadcaster.subscribe()"]
     B --> S["unfold 流: 先逐帧发送 pending 回放<br/>然后 select 等待"]
     S -->|"broadcast 收到新记录"| F["event: record<br/>data: RecordDetail JSON"]
-    S -->|"15s 无流量"| HB["`: heartbeat` 注释帧保活"]
+    S -->|"15s 无流量"| HB["heartbeat 注释帧保活"]
     S -->|"Lagged(订阅慢)"| C2["跳过丢失计数, 继续收"]
     S -->|"Closed"| X["流结束"]
 ```
 
-- 实时帧与内存尾缓冲同源（writer 在 commit 后同时喂两者，见第 5 节），回放与实时衔接不重不漏（测试 `tests.rs:2007`）。
+- 实时帧与内存尾缓冲同源（writer 在 commit 后同时喂两者，见第 5 节），回放与实时衔接不重不漏（测试 `tests.rs:2014`）。
 - 订阅者消费慢导致 broadcast 落后时按 Lagged 处理继续推最新帧，不重放历史；历史回放只有连接建立时的 `tail=N` 一次。
 
 ### 9.2 读路径与并发闸门
@@ -349,7 +349,7 @@ flowchart TD
     Q --> R["返回 JSON"]
 ```
 
-每次查询都新开连接看似昂贵，实为刻意取舍：reader 连接带 `query_only` 且不预留大缓存，多个仪表盘请求并发时不会各自囤积内存；WAL 模式保证读不阻塞写。清空历史（write_access 独占）会等活跃 reader 完成，但**不等 API 读信号量**——清空走 writer 队列，与信号量体系正交（测试 `tests.rs:471`）。
+每次查询都新开连接看似昂贵，实为刻意取舍：reader 连接带 `query_only` 且不预留大缓存，多个仪表盘请求并发时不会各自囤积内存；WAL 模式保证读不阻塞写。清空历史（write_access 独占）会等活跃 reader 完成，但**不等 API 读信号量**——清空走 writer 队列，与信号量体系正交（测试 `tests.rs:476`）。
 
 ## 10. 同库多 recorder 协调
 
@@ -362,7 +362,7 @@ flowchart TD
 | API 读查询 | read（共享） | — | 与 flush 并行（WAL） |
 | cleanup / clear_history | write（独占） | — | 排除一切读写，等活跃 reader 完成 |
 
-配合同库测试：`tests.rs:676`（一个 recorder 清空不影响另一个）、`tests.rs:635`（清理等待活跃 reader）。
+配合同库测试：`tests.rs:683`（一个 recorder 清空不影响另一个）、`tests.rs:640`（清理等待活跃 reader）。
 
 ## 11. 配置参数
 
@@ -377,7 +377,7 @@ flowchart TD
 | `cleanup_interval_hours` | 1 | ≥ 1 | 周期清理触发间隔 |
 | `reader_concurrency` | 2 | > 0 | 统计/列表读并发信号量 |
 
-配置解析把全部 `Option<T>` 在 `resolve_config`（`mod.rs:202-272`）落成 `ResolvedRecorderConfig`，零值一律拒绝（`tests.rs:1991`）；工厂仅接受结构化 args，`quick_setup` 明确不支持（`tests.rs:1981`）。
+配置解析把全部 `Option<T>` 在 `resolve_config`（`mod.rs:202-272`）落成 `ResolvedRecorderConfig`，零值一律拒绝（`tests.rs:1998`）；工厂仅接受结构化 args，`quick_setup` 明确不支持（`tests.rs:1988`）。
 
 ## 12. 测试布局
 
@@ -399,7 +399,7 @@ flowchart TD
 
 ## 14. 附录:`feat/query-recorder-retention-size` 分支差异
 
-> 本节记录分支相对上面 main v1.7.1 基线的增量,属学习材料;行为契约以代码、配置与测试为准。设计论证见 `pr-doc/design/design-query-recorder-retention-size.md`,PR 说明见 `pr-doc/pr-body/pr-body-query-recorder-retention-size.md`。
+> 本节记录分支相对上面 v1.8.0 基线的增量,属学习材料;行为契约以代码、配置与测试为准。设计论证见 `pr-doc/design/design-query-recorder-retention-size.md`,PR 说明见 `pr-doc/pr-body/pr-body-query-recorder-retention-size.md`。
 
 ### 14.1 新增配置 `retention_size`
 
@@ -486,7 +486,7 @@ meta.last_record_id = 新高水位                           // 同事务 upsert
 
 ### 14.5 分支行为速查
 
-| 场景 | base(main v1.7.1) | 分支 |
+| 场景 | base(v1.8.0) | 分支 |
 |---|---|---|
 | 持久化条数上限 | 仅 `retention_days` + 周期清理 | `retention_size` 双阈值 + writer 内联 + 周期兜底 |
 | `batch_size=2048` + `retention_size=10` | 无条数上限 | 每次满 flush 后仍为 10 条(3 个有界删除批次) |

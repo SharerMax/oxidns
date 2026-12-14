@@ -1,6 +1,6 @@
 # OxiDNS `load_balance` 插件实现解析
 
-> 分析基线：main v1.7.1（`ad2046d3`）· 2026-11-14。当前分支 `learning-doc`（`460de4ed`，2026-12-11）中本文涉及的文件与基线逐字节一致。
+> 分析基线：上游 v1.8.0 分支（`8fbfdaf5`，2026-12-14）· 同步 2026-12-15。本文涉及的文件与 v1.8.0 一致。
 > 代码位置：`src/plugin/executor/load_balance/`（`mod.rs` 140 行、`selection.rs` 173 行、`config.rs` 70 行、`metrics.rs` 65 行、`tests.rs` 225 行，均含测试）。
 > 注册方式：`#[plugin_factory("load_balance")]`（`mod.rs:77`）；模块声明无 feature 门控（`src/plugin/executor/mod.rs:60`），因此 minimal / standard / full bundle 都会编译并注册它。`src/build_info.rs:235` 的断言只校验默认构建的清单里确有此类型。
 > 生态位概述见 `../oxidns-plugin.md`，sequence 的编排语义见 `oxidns-plugin-sequence.md`；本文展开 `load_balance` 自身。
@@ -114,7 +114,7 @@ sequenceDiagram
     P->>MET: unregister_metric_source(tag)
 ```
 
-- 依赖声明用 field 路径 `args.executors[i].exec`（`mod.rs:99`），所以"缺插件/类别错"的错误信息能指回具体那一项；集成测试 `test_load_balance_dependency_validation`（`tests/plugin_integration.rs:6736`）覆盖四类错误：目标不存在、目标是 matcher、自引用、经 `sequence` 形成的环。
+- 依赖声明用 field 路径 `args.executors[i].exec`（`mod.rs:99`），所以"缺插件/类别错"的错误信息能指回具体那一项；集成测试 `test_load_balance_dependency_validation`（`tests/plugin_integration.rs:6777`）覆盖四类错误：目标不存在、目标是 matcher、自引用、经 `sequence` 形成的环。
 - `context.executor(field, tag)` 不仅查 tag，还校验类别是 executor（`src/plugin/registry/mod.rs:461-479`）。
 - **目标实例的所有权属于 runtime**：`load_balance` 只存 `Arc`，`destroy()` 只注销自己的指标源（`mod.rs:52-55`）。单测里的 `Stub::destroy()` 甚至故意 `panic!` 来断言不会被分支插件误销毁（`tests.rs:68-70`）。
 - `init()` 只注册指标源，`create()` 已做完所有可能失败的解析；没有后台任务、没有 context 克隆。
@@ -149,7 +149,7 @@ flowchart TD
 - 构造期把 `u32` 权重逐项累加成 `u64` 前缀和；`total_weight` 指数量级上限是 `u64::MAX`，实际不会溢出。
 - 每次 `random_range(0..total_weight)` 抽一张"票"，`partition_point(|limit| limit <= ticket)` 找到第一个大于票号的前缀和下标，等价于 O(log n) 的区间查找。
 - 例如权重 `[2,1,1]` → 前缀和 `[2,3,4]`，票 0/1 → 目标 0，票 2 → 目标 1，票 3 → 目标 2（`selection.rs:158-165`）。
-- 只保证概率，不保证短期精确配比；集成测试 9 次轮询得到每分支恰好 3 次，是因为用的是 round_robin（`tests/plugin_integration.rs:6972-6976`）。
+- 只保证概率，不保证短期精确配比；集成测试 9 次轮询得到每分支恰好 3 次，是因为用的是 round_robin（`tests/plugin_integration.rs:7013-7017`）。
 
 ## 6. 请求执行语义
 
@@ -215,7 +215,7 @@ sequenceDiagram
     S-->>C: Stop（mark 99 不执行）
 ```
 
-上面对应集成测试 `test_load_balance_nested_sequence_control_flow_and_reload_reset`（`tests/plugin_integration.rs:6793-6842`）：四轮选择 `11 / 22 / 33 / 11`，外层 `mark 99` 只在非 Stop 轮出现，`mark 77` 从未出现；循环两遍构建两个 runtime，验证重载后游标重置、重新从第一项开始。
+上面对应集成测试 `test_load_balance_nested_sequence_control_flow_and_reload_reset`（`tests/plugin_integration.rs:6835-6883`）：四轮选择 `11 / 22 / 33 / 11`，外层 `mark 99` 只在非 Stop 轮出现，`mark 77` 从未出现；循环两遍构建两个 runtime，验证重载后游标重置、重新从第一项开始。
 
 ### 7.1 包裹式插件的正确位置
 
@@ -237,7 +237,7 @@ flowchart LR
 
 ## 8. 上下文与 DNS 语义
 
-集成测试 `test_load_balance_ecs_cache_isolation_and_fallback`（`tests/plugin_integration.rs:6844-6995`）用真实 UDP 上游验证了两个重要性质：
+集成测试 `test_load_balance_ecs_cache_isolation_and_fallback`（`tests/plugin_integration.rs:6886-7036`）用真实 UDP 上游验证了两个重要性质：
 
 ```mermaid
 flowchart TD

@@ -1,6 +1,6 @@
 # OxiDNS `fallback` 插件实现解析
 
-> 分析基线：main v1.7.1（`ad2046d3`）· 2026-11-14。
+> 分析基线：上游 v1.8.0 分支（`8fbfdaf5`，2026-12-14）· 同步 2026-12-15。
 > 代码位置：`src/plugin/executor/fallback.rs`（730 行，含约 328 行测试），子查询上下文模型在 `src/core/context.rs:367-386`。
 > 类别契约见 `oxidns-plugin-executor.md`；与 forward 并发扇出的对比见第 10 节。
 > 本文只描述当前代码实际行为；与文档/注释不一致之处集中在第 11 节。

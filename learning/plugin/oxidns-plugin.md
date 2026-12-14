@@ -1,6 +1,6 @@
 # OxiDNS 插件系统实现解析
 
-> 分析基线：main `v1.7.1`（`ad2046d3`）· 2026-11-14。
+> 分析基线：上游 v1.8.0 分支（`8fbfdaf5`，2026-12-14）· 同步 2026-12-15。
 > 代码位置：`src/plugin/`（`mod.rs`、`registry/`、`dependency.rs` 以及四个类别目录），注册宏在 `crates/macros/`，启动/停止装配在 `src/app/bootstrap.rs`，reload 编排在 `src/app.rs`。
 > 插件是**编译期静态注册**的 Rust 实现，不是动态库；"没有某个插件"由 Cargo feature 裁剪决定。
 > 本文只描述当前代码的实际行为；与文档/注释不一致之处集中在第 14 节。本分支独有的实现集中列在第 16 节。
@@ -22,7 +22,7 @@ OxiDNS 把协议、策略、数据集都拆成插件，运行时只有一条以 
 |---|---:|---|
 | server | 4 | `udp_server` / `tcp_server` / `http_server`（DoH/DoH3）/ `quic_server`（DoQ） |
 | executor | 37 | 35 个 `#[plugin_factory]` + `prefer_ipv4` / `prefer_ipv6` |
-| matcher | 21 | 含 `has_cname`，以及 `_true` / `_false` 两个恒等谓词 |
+| matcher | 22 | 含 `has_cname`、`edns0opt`，以及 `_true` / `_false` 两个恒等谓词 |
 | provider | 6 | `domain_set` / `ip_set` / `geosite` / `geoip` / `adguard_rule` / `dynamic_domain_set` |
 
 设计上的三条硬约束：
@@ -46,7 +46,7 @@ OxiDNS 把协议、策略、数据集都拆成插件，运行时只有一条以 
 | `src/plugin/runtime_control.rs` | 28 | matcher/provider 运行期控制枚举 |
 | `src/plugin/{server,executor,matcher,provider}/mod.rs` | — | 类别 trait 与模块清单 |
 | `src/app/bootstrap.rs` | 222 | 托管生命周期：`start_application` / `stop_application` |
-| `src/app.rs` | 501 | 前台运行：`run_foreground` / `run_application` / `run_control_loop` / `reload_application` |
+| `src/app.rs` | 500 | 前台运行：`run_foreground` / `run_application` / `run_control_loop` / `reload_application` |
 | `crates/macros/src/lib.rs` | 52 | `#[plugin_factory("type")]` 过程宏 |
 
 关键类型：
@@ -320,33 +320,33 @@ main 的 reload 是**先停后建**（stop-then-rebuild），由应用层编排�
 
 ```mermaid
 sequenceDiagram
-    participant LOOP as app 控制循环
+    participant LOOPCTL as app 控制循环
     participant CTRL as AppController
     participant APP as reload_application
     participant BS as bootstrap
     participant MGR as PluginRuntimeManager
     participant OLD as 旧 runtime
-    LOOP->>APP: ControlCommand::Reload
-    APP->>CTRL: mark_reload_started(配置版本 SHA256)
+    LOOPCTL->>APP: ControlCommand Reload
+    APP->>CTRL: mark_reload_started 记录配置版本
     APP->>APP: load_and_validate_reload_config
-    APP->>CTRL: 失败 → mark_reload_failed（旧配置继续服务）
-    APP->>BS: stop_application(旧 assembly)
-    BS->>MGR: stop_with → 销毁旧 runtime
+    APP->>CTRL: 失败则 mark_reload_failed,旧配置继续服务
+    APP->>BS: stop_application 旧 assembly
+    BS->>MGR: stop_with 销毁旧 runtime
     Note over OLD: 此刻存在短暂停服窗口
-    APP->>BS: start_application(新配置)
-    BS->>MGR: start_with → 构建 + 激活新 runtime
-    APP->>CTRL: 成功 → mark_reload_succeeded
-    APP->>BS: 失败 → start_application(previous_config) 回滚
+    APP->>BS: start_application 新配置
+    BS->>MGR: start_with 构建并激活新 runtime
+    APP->>CTRL: 成功则 mark_reload_succeeded
+    APP->>BS: 失败时用 previous_config 重新 start_application 回滚
 ```
 
-`reload_application`（`src/app.rs:379-437`）的完整语义：
+`reload_application`（`src/app.rs:378-436`）的完整语义：
 
-1. **加载与校验先行**：`load_and_validate_reload_config()`（`app.rs:438-455`）重新执行 `config::init()` + `plugin::validate_configuration()`；失败只 `mark_reload_failed`，旧代不受影响、继续服务。
+1. **加载与校验先行**：`load_and_validate_reload_config()`（`app.rs:437-448`）重新执行 `config::init()` + `plugin::validate_configuration()`；失败只 `mark_reload_failed`，旧代不受影响、继续服务。
 2. **停止旧代**：`bootstrap::stop_application(assembly)` 停 API、销毁 runtime。此时到新代监听就绪之间没有服务在跑，这是有意接受的取舍。
 3. **启动新代**：`bootstrap::start_application(candidate)`；成功则替换 assembly 与 current_config，`mark_reload_succeeded()`。
 4. **失败回滚**：新代启动失败时用 `previous_config` 再走一次 `start_application`；恢复成功记 `mark_reload_failed("reload failed and previous configuration was restored: ...")`，恢复失败则同时报告 reload 与 rollback 两个错误并向上传播。
 
-`GET /reload/status` 返回 `ReloadSnapshot`（`src/infra/control.rs:203`）：`status`、`pending`、`in_progress`、`last_started_ms`、`last_completed_ms`、`last_success_ms`、`last_error`、`running_version` / `target_version`（配置文件 SHA256）。没有阶段(phase)机。
+`GET /reload/status` 返回 `ReloadSnapshot`（`src/infra/control.rs:204`）：`status`、`pending`、`in_progress`、`last_started_ms`、`last_completed_ms`、`last_success_ms`、`last_error`、`running_version` / `target_version`（配置文件 SHA256）。没有阶段(phase)机。
 
 ## 11. 生命周期与销毁
 
@@ -445,10 +445,10 @@ cargo test --lib plugin::executor::sequence
 
 ## 16. 分支特有实现（未进 main）
 
-以下实现只存在于 `fix/code-review-priorities` 分支，main（v1.7.1）没有对应代码：
+以下实现只存在于 `fix/code-review-priorities` 分支，v1.8.0 没有对应代码：
 
-- **Staged reload（零停机热重载）**：候选 API hub 提前安装、`stage_runtime` / `commit_staged_runtime` 两段式、指标 staging（`begin/flush/abort_metric_staging`）、`prepare_assembly` / `activate_assembly` 编排、SO_REUSEPORT 双代并存。提交：`36b27388`、`b7c93320`、`72637c47`、`cd9881f4`、`03ac4154`。设计与 PR 系列见 `pr-doc/pr-series-staged-reload.md`、`pr-doc/design-zero-downtime-reload.md`。
-- **信号量连接池重构**：上游连接池改为信号量模型。提交：`ac055074`、`cd9f5cbc`、`3e3db421`；见 `pr-doc/pr-series-semaphore-pools.md`、`pr-doc/design-semaphore-pool-refactor*.md`。
-- **cache single-flight**：并发缓存击穿合并。提交：`4c4cb1dc`、`659dcf15`；见 `pr-doc/pr-body-cache-hardening.md`、`pr-doc/pr-split-cache-hardening.md`。
-- **`drop_edns0opt` executor 与 `edns0opt` matcher**：main 只有 `forward_edns0opt` executor；`EdnsOption::code()` 方法本身已在 main（`crates/proto/src/rdata/basic.rs:649`）。见 `pr-doc/pr-body-edns0-option-code.md`、`pr-doc/pr-body-edns0opt-matcher.md`、`pr-doc/pr-series-edns0.md`。
-- **历史残留清理的落点差异**：分支提交 `31f20124` 删除了 `PluginCreateContext.candidate` 恒 false 字段并把 `Server::run()` 标记为 `#[deprecated]`。main 上 `candidate` 字段本就不存在（该清理与 main 现状一致），但 `Server::run()` 在 main 仍是普通 trait 方法、未标 deprecated。
+- **Staged reload（零停机热重载）**：候选 API hub 提前安装、`stage_runtime` / `commit_staged_runtime` 两段式、指标 staging（`begin/flush/abort_metric_staging`）、`prepare_assembly` / `activate_assembly` 编排、SO_REUSEPORT 双代并存。提交：`36b27388`、`b7c93320`、`72637c47`、`cd9881f4`、`03ac4154`。设计与 PR 系列见 `pr-doc/pr-series-staged-reload.md`、`pr-doc/design/design-zero-downtime-reload.md`。
+- **信号量连接池重构**：上游连接池改为信号量模型。提交：`ac055074`、`cd9f5cbc`、`3e3db421`；见 `pr-doc/pr-series-semaphore-pools.md`、`pr-doc/design/design-semaphore-pool-refactor*.md`。
+- **cache single-flight**：并发缓存击穿合并。提交：`4c4cb1dc`、`659dcf15`；见 `pr-doc/pr-body/pr-body-cache-hardening.md`、`pr-doc/pr-split-cache-hardening.md`。
+- **`drop_edns0opt` executor**：按 blacklist/whitelist 剥离请求与响应中的 EDNS0 选项。v1.8.0 已有 `edns0opt` matcher 与 `edns_filter` executor，但没有 `drop_edns0opt`。见 `pr-doc/pr-body/pr-body-edns0-option-code.md`、`pr-doc/pr-series-edns0.md`。
+- **历史残留清理的落点差异**：分支提交 `31f20124` 删除了 `PluginCreateContext.candidate` 恒 false 字段并把 `Server::run()` 标记为 `#[deprecated]`。v1.8.0 上 `candidate` 字段本就不存在（该清理与 v1.8.0 现状一致），但 `Server::run()` 仍是普通 trait 方法、未标 deprecated。

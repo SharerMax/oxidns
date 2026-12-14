@@ -1,7 +1,7 @@
 # OxiDNS `resp_ip` matcher 实现解析
 
-> 分析基线：main v1.7.1-14（`4a8d6a55`）· 2026-11-15。
-> 代码位置：`src/plugin/matcher/resp_ip.rs`（199 行，含测试）；共享基建 `src/plugin/matcher/rules/`（528 行）、`src/core/rule_matcher/ip.rs`、`crates/proto/src/message.rs`。
+> 分析基线：上游 v1.8.0 分支（`8fbfdaf5`，2026-12-14）· 同步 2026-12-15。
+> 代码位置：`src/plugin/matcher/resp_ip.rs`（199 行，含测试）；共享基建 `src/plugin/matcher/rules/`（558 行）、`src/core/rule_matcher/ip.rs`、`crates/proto/src/message.rs`。
 > 类别级上下文见 [oxidns-plugin-matcher.md](oxidns-plugin-matcher.md)（`resp_ip` 是其中第 4 节"数据类 matcher"五插件之一）；本文只展开 `resp_ip` 自身的实现细节。
 
 ## 1. 定位与职责
@@ -37,10 +37,10 @@
 | `RespIpFactory` | `resp_ip.rs:30-64` | 工厂：依赖边提取、create、quick setup |
 | `build_resp_ip_matcher` | `resp_ip.rs:66-76` | create/quick setup 共用装配函数 |
 | `RespIpMatcher` | `resp_ip.rs:78-84` | 运行期实例：内联规则 + provider 列表 |
-| `rules/config.rs` | `rules/config.rs:8-30` | args/quick setup 参数 → token 列表 |
-| `rules/sources.rs` | `rules/sources.rs:66-134` | token 三分（内联/文件/$tag）+ IP 规则编译 |
+| `rules/config.rs` | `rules/config.rs:8-75` | args/quick setup 参数 → token 列表（`visit_rule_list` 按字段名报错） |
+| `rules/sources.rs` | `rules/sources.rs:66-142` | token 三分（内联/文件/$tag）+ `compile_ip_rules` IP 规则编译 |
 | `rules/providers.rs` | `rules/providers.rs:21-50` | provider 解析与 IP 能力校验 |
-| `IpPrefixMatcher` | `core/rule_matcher/ip.rs:255-412` | 内联规则的编译容器与热路径查询 |
+| `IpPrefixMatcher` | `core/rule_matcher/ip.rs:256-412` | 内联规则的编译容器与热路径查询 |
 | `Message::has_answer_ip` | `crates/proto/src/message.rs:643-648` | answer 区逐 IP 回调 |
 | `Record::ip_addr` | `crates/proto/src/record.rs:156-158` | A/AAAA → `IpAddr` 提取 |
 | `Provider::contains_ip` | `plugin/provider/mod.rs:66-68` | `$ip_set`/`$geoip` 命中接口 |
@@ -57,7 +57,7 @@ flowchart TD
     end
     subgraph CREATE["create（同步，纯解析）"]
         C1["parse_rules_from_value<br/>字符串或字符串数组，按 ,/空白切分"] --> C2["build_resp_ip_matcher"]
-        C2 --> C3["parse_ip_rules_and_set_tags<br/>split_rule_sources 三分 token"]
+        C2 --> C3["parse_ip_rules_and_set_tags → compile_ip_rules<br/>split_rule_sources 三分 token"]
         C3 --> C3a["内联 + &file → count_ip_capacities<br/>两遍扫描：先分类 v4/v6 预留容量"]
         C3a --> C3b["IpPrefixMatcher.add_rule 逐条装入<br/>CIDR/裸IP → 闭区间 Ipv4/6Range"]
         C3b --> C3c["finalize_compact：合并排序 + 编译<br/>并丢弃源区间"]
@@ -76,10 +76,10 @@ flowchart TD
 
 要点：
 
-- **依赖边在工厂期生成**（`resp_ip.rs:35-41`）：字段名形如 `args.ip_set_tags[0]`，registry 据此把 `$tag` 引用的 provider 排在 matcher 之前初始化。`provider_tags_from_rules`（`sources.rs:126-134`）刻意**不读取 `&file`**——依赖分析阶段不应有文件 I/O，不存在的文件路径在此阶段不报错。
+- **依赖边在工厂期生成**（`resp_ip.rs:35-41`）：字段名形如 `args.ip_set_tags[0]`，registry 据此把 `$tag` 引用的 provider 排在 matcher 之前初始化。`provider_tags_from_rules`（`sources.rs:134-142`）刻意**不读取 `&file`**——依赖分析阶段不应有文件 I/O，不存在的文件路径在此阶段不报错。
 - **quick setup 的依赖边字段前缀不同**（`resp_ip.rs:43-49`）：`get_quick_setup_dependency_specs` 用裸 `ip_set_tags`（无 `args.` 前缀），因为 quick setup 参数不是 YAML args 树，而是单个字符串参数（`resp_ip 10.0.0.0/8,$set` → 按 `,`/空白切分后走同一装配函数）。
-- **规则解析执行两次**：依赖分析一次、create 一次。两次都是纯内存解析（文件读取发生在 create 的 `scan_ip_rules` 里），代价可接受；副作用是 `&file` 内容非法会在 create 期报错，而 `$tag` 不存在或能力不符在 init 期报错——**配置错误的暴露阶段由规则形态决定**。
-- **`finalize_compact` 而非 `finalize`**（`sources.rs:79`）：编译后的查询结构拥有全部数据，源区间被清空/移走，不保留重复副本（与 `ip_set`/`geoip` 一致，2026-05 release 记录过这次内存优化）。
+- **规则解析执行两次**：依赖分析一次、create 一次。两次都是纯内存解析（文件读取发生在 create 的 `compile_ip_rules → scan_ip_rules` 里），代价可接受；副作用是 `&file` 内容非法会在 create 期报错，而 `$tag` 不存在或能力不符在 init 期报错——**配置错误的暴露阶段由规则形态决定**。共享解析入口在 v1.8.0 经 `parse_rule_list`/`visit_rule_list`/`rule_tokens` 实现，YAML 形态错误会按字段名与列表下标报告（`config.rs:8-56`、`140-144`）。
+- **`finalize_compact` 而非 `finalize`**（`sources.rs:87`）：编译后的查询结构拥有全部数据，源区间被清空/移走，不保留重复副本（与 `ip_set`/`geoip` 一致，2026-05 release 记录过这次内存优化）。
 
 ## 4. 求值热路径：`is_match`
 
@@ -115,7 +115,7 @@ flowchart TD
 - **`is_some_and` 消掉 Option 匹配**：无响应直接短路 false，不进入答案遍历。
 - **`has_answer_ip`（`message.rs:643-648`）是零分配回调**：`filter_map(Record::ip_addr).any(pred)` 把"提取 + 过滤 + 判定"融进一次遍历，不为 IP 列表建中间 `Vec`（对比 `answer_ips()` 会分配）。
 - **内联规则与 provider 是 OR**，且顺序固定：先查编译过的本地 `IpPrefixMatcher`（无锁无间接），再线性扫 `ip_sets`（`Vec<Arc<dyn Provider>>`，通常 0-2 个元素）。provider 的动态派发查询放最后，让最便宜的路径先短路。
-- **`ip_set` provider 自身也可能级联**（`provider/ip_set.rs:136-149`）：先查快照 matcher，再委托它引用的 `referenced_sets`——resp_ip 视角的一次 `contains_ip` 在 provider 内部可能是多级链，但 resp_ip 不感知。
+- **`ip_set` provider 自身也可能级联**（`provider/ip_set.rs:138-149`）：先查快照 matcher，再委托它引用的 `referenced_sets`——resp_ip 视角的一次 `contains_ip` 在 provider 内部可能是多级链，但 resp_ip 不感知。
 - **每个答案 IP 独立判定，命中即停**：100 条答案里第 1 条命中时，后 99 条不再触碰任何数据结构。
 
 ## 5. `IpPrefixMatcher`：内联规则的编译与查询
@@ -157,7 +157,7 @@ IPv6 则简单得多：合并后的非重叠区间排成 `Box<[Ipv6Range]>`，�
 
 规则文本层面，IPv6 走标准库 `IpAddr` 解析（`parse_ip_prefix`，`ip.rs:708-771`），支持 RFC 4291 全部压缩写法（`2001:db8::/32`、`::ffff:192.0.2.1` 嵌入）；解析后统一归一化为 u128 位串 + 掩码，`2001:db8:0:0::/32` 与 `2001:db8::/32` 装载结果相同且编译期合并。不接受 zone ID（`fe80::1%eth0`）、方括号包裹（`[2001:db8::1]` 是 SocketAddr/URI 语法，裸 `IpAddr` 字面量解析直接失败）与多 `/`（如 `.../32/48`）。
 
-`resp_ip` 不直接调用这套结构的编译函数——`rules/sources.rs` 是唯一装配方，matcher 侧只见 `IpPrefixMatcher` 成品。
+`resp_ip` 不直接调用这套结构的编译函数——`rules/sources.rs` 的 `compile_ip_rules` 是公共装配入口（`resp_ip` 经 `parse_ip_rules_and_set_tags` 间接使用；`forward` 的 `bogus_answer_ips` 过滤也直接调用它），matcher 侧只见 `IpPrefixMatcher` 成品。
 
 ## 6. 与同族 matcher 的对比
 
@@ -181,7 +181,7 @@ IPv6 则简单得多：合并后的非重叠区间排成 `Box<[Ipv6Range]>`，�
 | `test_resp_ip_matcher_only_checks_answer_section` | additional 区命中规则的 A 记录不计入 |
 | `test_resp_ip_matcher_matches_a_record_and_requires_response` | 无响应 false；answer A 命中 true |
 
-共享基建的测试分布在各自模块：token 切分与三分（`config.rs`、`sources.rs`）、`IpPrefixMatcher` 的区间合并/跨页/页编码边界（`ip.rs` 约 30 个测试）、provider 能力校验由集成测试覆盖。注意 `resp_ip.rs` 里 `parse_ip_prefix_matcher` 是 `#[cfg(test)]` 专用入口——生产路径只能经 `parse_ip_rules_and_set_tags`。
+共享基建的测试分布在各自模块：token 切分与三分（`config.rs`、`sources.rs`）、`IpPrefixMatcher` 的区间合并/跨页/页编码边界（`ip.rs` 22 个测试）、provider 能力校验由集成测试覆盖。注意共享模块 `rules/sources.rs` 里的 `parse_ip_prefix_matcher` 是 `#[cfg(test)]` 专用入口（`sources.rs:10-27`）——生产路径只能经 `parse_ip_rules_and_set_tags`（或其内部的 `compile_ip_rules`）。
 
 ## 8. 设计要点与观察
 
@@ -194,7 +194,7 @@ IPv6 则简单得多：合并后的非重叠区间排成 `Box<[Ipv6Range]>`，�
 **观察**：
 
 1. **答案区大时是 O(答案数 × 查询成本)**：`has_answer_ip` 不去重，CNAME 链返回多个 A/AAAA 时逐个判定。通常答案数是个位数，成本可忽略；但极端场景（如 `all:` 合成响应）下每个 IP 都要过一遍 provider 链。
-2. **`ip_sets` 扫描无家族预判**：`ip_rules.contains_ip` 内部对 v4/v6 分家（v4 查询不碰 v6 结构），但 `ip_sets.iter().any(...)` 会把 v4 地址也喂给只含 v6 规则的 provider——`ip_set` 内部有 `has_family_rules` 快速判空（`ip_set.rs:140-147`）兜底，成本是一次快照读取，不构成热点，但语义上是"provider 自我优化"而非"调用方裁剪"。
-3. **`&mut DnsContext` 只读使用**：与全部 21 个 matcher 一致（类别文档第 9 节），resp_ip 不写上下文；`is_some_and` 闭包里对 `response` 的借用是只读的。
+2. **`ip_sets` 扫描无家族预判**：`ip_rules.contains_ip` 内部对 v4/v6 分家（v4 查询不碰 v6 结构），但 `ip_sets.iter().any(...)` 会把 v4 地址也喂给只含 v6 规则的 provider——`ip_set` 内部有 `has_family_rules` 快速判空（`ip_set.rs:140-148`）兜底，成本是一次快照读取，不构成热点，但语义上是"provider 自我优化"而非"调用方裁剪"。
+3. **`&mut DnsContext` 只读使用**：与全部 22 个 matcher 一致（类别文档第 9 节），resp_ip 不写上下文；`is_some_and` 闭包里对 `response` 的借用是只读的。
 4. **两次解析 args 的一致性**：`get_dependency_specs` 与 `create` 各调一次 `parse_rules_from_value`，两次结果必须一致才能保证"依赖边 ⊇ 实际引用"。当前实现中两者是同一个纯函数，天然一致；若未来在 create 期加入参数变换（如规则重写），需要同步改依赖提取，否则拓扑序可能漏边。
 5. **quick setup 参数无引号转义**：`resp_ip 10.0.0.0/8,$set` 按 `,`/空白切分，规则 token 本身不含这两类字符（IP/CIDR/tag 均不会），当前规则语法下无歧义；这是继承自共享 `parse_quick_setup_rules` 的通用约束，不是 resp_ip 特有。
