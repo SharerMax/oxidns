@@ -376,6 +376,16 @@ export const enUSPluginDefined = {
             consensus: "Negative consensus",
           },
         },
+        bogus_answer_ips: {
+          label: "Bogus answer addresses",
+          description:
+            "Accepts IPs, CIDRs, and rule files. Any matching A/AAAA in the answer section discards the entire reply. One upstream is queried by default. Increase concurrency to query multiple upstreams together.",
+          example: "0.0.0.0/8",
+        },
+        "bogus_answer_ips[]": {
+          label: "Enter value",
+          example: "0.0.0.0",
+        },
         upstreams: {
           label: "upstream list",
           description: "Define one or more upstream targets.",
@@ -489,12 +499,15 @@ export const enUSPluginDefined = {
           forward_success_total: "Successful forwards",
           forward_error_total: "Forward failures",
           forward_timeout_total: "Forward timeouts",
+          forward_incomplete_alias_selected_total: "Incomplete alias responses",
+          forward_bogus_answer_total: "Bogus answers dropped",
           forward_latency_count: "Latency samples",
           forward_latency_sum_ms: "Total latency (ms)",
           forward_upstream_query_total: "Upstream queries",
           forward_upstream_success_total: "Upstream successes",
           forward_upstream_error_total: "Upstream failures",
           forward_upstream_timeout_total: "Upstream timeouts",
+          forward_upstream_bogus_total: "Upstream bogus answers dropped",
           forward_upstream_latency_count: "Upstream latency samples",
           forward_upstream_latency_sum_ms: "Upstream total latency (ms)",
         },
@@ -502,11 +515,15 @@ export const enUSPluginDefined = {
           forward_query_total:
             "The total number of queries initiated by the forwarding executor.",
           forward_success_total:
-            "The total number of queries that successfully obtained a response from the upstream.",
+            "The number of forward queries that selected a DNS response.",
           forward_error_total:
-            "The total number of queries for which the upstream returned an error or could not get a response.",
+            "The number of forward queries that failed to select a DNS response.",
           forward_timeout_total:
             "The total number of queries that did not receive a response from the upstream due to timeout.",
+          forward_incomplete_alias_selected_total:
+            "The number of times a selection-aware concurrent mode (balanced, prefer_positive, consensus) picked an incomplete CNAME alias response as the best available result; single-upstream and fastest modes are excluded.",
+          forward_bogus_answer_total:
+            "The total number of upstream responses discarded because an answer address matched bogus_answer_ips.",
           forward_latency_count:
             "The number of completed queries included in latency statistics.",
           forward_latency_sum_ms:
@@ -514,11 +531,13 @@ export const enUSPluginDefined = {
           forward_upstream_query_total:
             "The total number of requests made to this upstream.",
           forward_upstream_success_total:
-            "The number of successful responses returned by this upstream.",
+            "The number of DNS responses received from this upstream, including responses discarded by the forwarder.",
           forward_upstream_error_total:
             "The number of times this upstream request failed.",
           forward_upstream_timeout_total:
             "The number of times this upstream request has timed out.",
+          forward_upstream_bogus_total:
+            "The number of responses from this upstream discarded because an answer address matched bogus_answer_ips.",
           forward_upstream_latency_count:
             "The number of requests included in this upstream latency statistics.",
           forward_upstream_latency_sum_ms:
@@ -610,7 +629,7 @@ export const enUSPluginDefined = {
           cache_insert_total:
             "The total number of times cache entries have been inserted or updated.",
           cache_skip_total:
-            "The total number of responses that were skipped from cache due to write policy (truncated responses, no TTL, low positive TTL).",
+            "The total number of responses that were skipped from cache due to write policy (truncated responses, no TTL, incomplete alias responses, low positive TTL).",
           cache_lazy_refresh_total:
             "Total number of Lazy Cache background refresh attempts (by result: started / success / failed).",
           cache_entry_count: "The number of entries currently in the cache.",
@@ -2457,6 +2476,44 @@ export const enUSPluginDefined = {
       },
       quickSetup: {
         paramPlaceholder: "IN or 1",
+      },
+    },
+    edns0opt: {
+      name: "EDNS0 Option",
+      description:
+        "Match by the presence of EDNS0 option codes in the request or response OPT",
+      fields: {
+        codes: {
+          label: "Option Code",
+          description:
+            'Required and non-empty; define the EDNS0 option codes that must be present. Integers and decimal strings (8 and "8") are equivalent and may be mixed; all values are validated as u16.',
+          example: "8\n12",
+        },
+        "codes[]": {
+          label: "Enter value",
+          example: "8",
+        },
+        require: {
+          label: "Match requirement",
+          description:
+            "any (default) matches when at least one code is present; all requires every code to be present.",
+          options: {
+            any: "Any",
+            all: "All",
+          },
+        },
+        source: {
+          label: "Match source",
+          description:
+            "request (default) reads the request OPT; response reads the response OPT.",
+          options: {
+            request: "Request",
+            response: "Response",
+          },
+        },
+      },
+      quickSetup: {
+        paramPlaceholder: "8,12",
       },
     },
     client_ip: {
