@@ -257,12 +257,12 @@ self.metrics.record_upstream_adopted(0);
 pub(super) struct UpstreamMetrics {
     name: String,
     ...
-    pub(super) adopted_total: AtomicU64,
+    adopted_total: AtomicU64,
     ...
 }
 ```
 
-与 `bogus_total` 一样保持 `pub(super)`,便于测试直接断言。
+`adopted_total` 与 `success_total` / `bogus_total` 一样保持私有,测试通过 `#[cfg(test)]` 计数访问方法断言,不扩大生产代码可见性。
 
 **2) 新增索引保护 helper:**
 

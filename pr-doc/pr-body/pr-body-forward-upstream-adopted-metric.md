@@ -1,7 +1,7 @@
 # PR:feat(forward): add per-upstream adopted response metric
 
 **目标分支**:svenshi/oxidns `v1.8.0`
-**来源分支**:SharerMax/oxidns `feat/forward-upstream-adopted-metric`(1 个提交,基于 `origin/v1.8.0` @ `8fbfdaf5`)
+**来源分支**:SharerMax/oxidns `feat/forward-upstream-adopted-metric`(2 个提交,基于 `origin/v1.8.0` @ `8fbfdaf5`)
 **关联 Issue**:[#483](https://github.com/svenshi/oxidns/issues/483)
 **设计记录**:`learning-doc` 分支 `pr-doc/design/design-forward-upstream-adopted-metric.md`
 
@@ -44,7 +44,7 @@ forward_upstream_adopted_total{plugin_tag, upstream}
   - `UpstreamMetrics` 增加 `adopted_total: AtomicU64`;
   - 新增索引保护的 `record_upstream_adopted(idx)` helper;
   - `collect()` 导出 `forward_upstream_adopted_total`,复用既有 `plugin_tag` / `upstream` 标签和 `upstream_metric_names` 去重逻辑,无新增基数;
-  - 为测试可见性将上游 `success_total` 提升为 `pub(super)`。
+  - 上游 `success_total` / `adopted_total` / `bogus_total` 字段保持私有,测试通过 `#[cfg(test)]` 计数访问方法断言,不扩大生产代码可见性。
 - `src/plugin/executor/forward/tests.rs`:覆盖四种选择模式、负向 grace、负向共识最后一票、`IncompleteAlias`、bogus 跳过/全部 bogus、单上游正常与 bogus、`sum(adopted) == success_total` 不变量;`metrics.rs` 增加按上游导出测试。
 
 ## 影响面
@@ -73,8 +73,9 @@ WebUI `npm run typecheck` 未执行:当前环境缺少 `webui/node_modules`。�
 | 提交(本分支) | 内容 |
 |---|---|
 | `e58b5f33` | feat(forward): add per-upstream adopted response metric |
+| `67259e70` | refactor(forward): keep upstream metric fields private |
 
 ## 已知事项与回退
 
-- 这是纯增量指标,无配置/持久化迁移;回退只需还原该提交。
+- 这是纯增量指标,无配置/持久化迁移;回退只需还原该分支提交。
 - 持续流量下 `collect()` 非原子读取多个 counter,某个 scrape 快照中 `sum(adopted)` 与 `forward_success_total` 可能出现瞬时偏差;单查询逻辑不变量始终成立,线上应使用 `rate()` 聚合并容忍正常采集抖动。
