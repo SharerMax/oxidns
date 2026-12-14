@@ -313,7 +313,7 @@ flowchart TD
 
 ## 7. 上游查询与协议
 
-`Upstream` trait（`infra/network/upstream/traits.rs:17-111`，`query_with_deadline` 在 `:63`）对 forward 暴露的契约非常窄：
+`Upstream` trait（`infra/network/upstream/traits.rs:17-108`，`query_with_deadline` 在 `:63`）对 forward 暴露的契约非常窄：
 
 ```mermaid
 flowchart TD

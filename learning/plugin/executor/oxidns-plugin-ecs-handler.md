@@ -3,7 +3,7 @@
 > 分析基线：上游 v1.8.0 分支（`8fbfdaf5`，2026-12-14）· 同步 2026-12-15，含 upstream PR #426（`afc23736`）的链前剥离语义。
 > 代码位置：`src/plugin/executor/ecs_handler.rs`（578 行，含测试；实现约 241 行）。
 > 关联模块：ECS 载荷模型在 `crates/proto/src/rdata/basic.rs`（`ClientSubnet`），IPv4-mapped 归一化在 `src/infra/network/ip.rs`，cache 的 ECS 键联动在 `src/plugin/executor/cache/key.rs`。
-> 本文只描述 v1.8.0 实际行为；分支（`fix/code-review-priorities`）独有的实现集中在文末「分支特有实现（未进 main）」一节，与文档/注释不一致之处集中在第 12 节。
+> 本文只描述 v1.8.0 实际行为；分支（`fix/code-review-priorities`）独有的实现集中在文末「分支特有实现（未进上游 v1.8.0）」一节，与文档/注释不一致之处集中在第 12 节。
 
 ## 1. 插件定位
 
@@ -270,9 +270,9 @@ flowchart TD
 5. **`cache` 之后的 ecs_handler 会导致跨子网污染**（第 7 节）：v1.8.0 的 cache 没有插入时校验，缓存键在 cache 执行点构建；ecs_handler 排在其后时键里没有 ECS，子网相关答案进入共享键。`oxidns check` 的依赖树能看到顺序，但不会对"语义顺序"报警。
 6. **两侧清理与 LIFO 收尾顺序的相互作用**：continuation 后处理按 LIFO 执行——**上游包裹插件的收尾最后执行**（见 `oxidns-plugin-sequence.md` §6，`chain.rs:1125` 测试）。ecs_handler 在链上游时，它的响应侧清理在所有下游包裹插件收尾**之后**运行，能兜底剥掉下游回显的 ECS；反过来，若回显类插件（如配置了 code 8 的 `forward_edns0opt`）排在 ecs_handler **上游**，其收尾在最后，可能把 ECS 重新写回响应，绕过清理。链返回 `Err` 时响应清理不执行（`?` 提前上抛）。
 
-## 分支特有实现（未进 main）
+## 分支特有实现（未进上游 v1.8.0）
 
 以下实现只存在于 `fix/code-review-priorities` 分支，v1.8.0 没有对应代码：
 
-- **链后（chain-post）两侧清理**（`e23a1870`）：`forwarded=false` 时链结束后**同时剥离请求与响应**的 ECS，覆盖"非 IN 分支未处理的客户端 ECS（请求侧）、下游注入的 ECS、本插件合成的 ECS"三种残留来源。v1.8.0（PR #426，`afc23736`）改为链前剥离 + 链后仅剥响应：客户端 ECS 在下游/上游执行期间就不可见，请求侧无需链后清理。本分支是在 main 旧语义（链前准备 + 链后两侧清理，请求侧靠 post 兜底）基础上的修正方向；上游最终选择了更彻底的链前方案。
+- **链后（chain-post）两侧清理**（`e23a1870`）：`forwarded=false` 时链结束后**同时剥离请求与响应**的 ECS，覆盖"非 IN 分支未处理的客户端 ECS（请求侧）、下游注入的 ECS、本插件合成的 ECS"三种残留来源。v1.8.0（PR #426，`afc23736`）改为链前剥离 + 链后仅剥响应：客户端 ECS 在下游/上游执行期间就不可见，请求侧无需链后清理。本分支是在更早主线的旧语义（链前准备 + 链后两侧清理，请求侧靠 post 兜底）基础上的修正方向；上游最终选择了更彻底的链前方案。
 - 分支笔记中"合成 ECS 后链中可见性探测桩（`EcsProbe`）+ 链后两侧清理回归测试"（如 `test_ecs_handler_send_inserts_ecs_mid_chain_and_strips_both_after`、`test_ecs_handler_strips_unforwarded_client_ecs_from_non_in_request`）与"窄化合成条目剥离"的提案随 chain-post 方案一起仅存于分支。

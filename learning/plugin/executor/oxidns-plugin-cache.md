@@ -520,7 +520,7 @@ flowchart TD
 cargo test --lib cache
 ```
 
-## 分支特有实现（未进 main）
+## 分支特有实现（未进上游 v1.8.0）
 
 以下实现只存在于 `fix/code-review-priorities` 分支，v1.8.0 没有对应代码：
 

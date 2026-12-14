@@ -316,7 +316,7 @@ API 路由由 `register_plugin_runtime_control_routes()` 统一挂在 `/plugins/
 
 ## 10. 热重载
 
-main 的 reload 是**先停后建**（stop-then-rebuild），由应用层编排，没有候选代与旧代并存的阶段：
+v1.8.0 的 reload 是**先停后建**（stop-then-rebuild），由应用层编排，没有候选代与旧代并存的阶段：
 
 ```mermaid
 sequenceDiagram
@@ -443,7 +443,7 @@ cargo test --lib plugin::dependency
 cargo test --lib plugin::executor::sequence
 ```
 
-## 16. 分支特有实现（未进 main）
+## 16. 分支特有实现（未进上游 v1.8.0）
 
 以下实现只存在于 `fix/code-review-priorities` 分支，v1.8.0 没有对应代码：
 

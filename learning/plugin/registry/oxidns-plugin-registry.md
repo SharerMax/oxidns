@@ -300,7 +300,7 @@ flowchart TD
 5. **`load_catalog` 与 `analyze_configuration` 的轻度重复**：两者都从 inventory 重建工厂表并做重复类型检测（`registry/mod.rs:143-148` vs `plugin/mod.rs:111-164`）。后者面向静态分析独立成套，代价是同类逻辑两份。
 6. **世代切换是先停后建**：`initialize` 开头即销毁旧世代（`runtime.rs:74-78`），应用层 reload 也是 stop → start 的顺序，切换期间存在短暂停服窗口；插件初始化期看到的 outbound 一定是本代的（没有旧 profile 可见性问题），但"零停机"不在 v1.8.0 的能力集内。本分支曾实现 staged reload 解除该窗口，未进 v1.8.0，见第 14 节。
 
-## 14. 分支特有实现（未进 main）
+## 14. 分支特有实现（未进上游 v1.8.0）
 
 以下实现只存在于 `fix/code-review-priorities` 分支，v1.8.0 没有对应代码：
 

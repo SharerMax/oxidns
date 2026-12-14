@@ -267,6 +267,6 @@ flowchart TD
 6. **嵌套深度与 async 栈**：每层 wrapping 是一层 async 栈；`sequence` 内部用显式 pc 循环避免同层递归（`oxidns-plugin-sequence.md` §10），但 jump/goto/多层包裹仍按嵌套加深。深链配置需留意。
 7. **`dual_selector` 是双类型注册的唯一特例**：`prefer_ipv4`/`prefer_ipv6` 共享实现、仅 `RecordType` 不同。再遇到"同一实现多个类型名"时照此模式，不要用属性宏复制粘贴两个空 struct。
 
-## 分支特有实现（未进 main）
+## 分支特有实现（未进上游 v1.8.0）
 
 分支 `fix/code-review-priorities` 上存在一个 v1.8.0 没有的 executor：**`drop_edns0opt`**（`src/plugin/executor/drop_edns0opt.rs`）——按 blacklist（默认，移除所列 codes）/whitelist（仅保留所列 codes）两种模式剥离请求与响应中的 EDNS0 选项（`skip_request_strip: true` 可跳过请求侧），wrapping 模式处理返回路径。v1.8.0 已有 `edns_filter`（请求 EDNS0 选项过滤）、`forward_edns0opt` 与 `load_balance`（多目标负载均衡），均已并入第 4 节生产清单；`edns0opt` matcher 也已在 v1.8.0 中。
