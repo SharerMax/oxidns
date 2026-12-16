@@ -187,6 +187,19 @@ fn test_metrics() -> Arc<ForwardMetrics> {
     ))
 }
 
+fn adopted_counts(metrics: &ForwardMetrics) -> Vec<u64> {
+    metrics
+        .upstreams
+        .iter()
+        .map(|up| up.adopted_count())
+        .collect()
+}
+
+fn assert_adopted_matches_success(metrics: &ForwardMetrics) {
+    let adopted: u64 = adopted_counts(metrics).into_iter().sum();
+    assert_eq!(adopted, metrics.success_total.load(Ordering::Relaxed));
+}
+
 #[tokio::test]
 async fn concurrent_returns_error_when_all_upstreams_fail() {
     let metrics = test_metrics();
@@ -391,7 +404,7 @@ async fn single_success_stops_when_short_circuit_enabled() {
     assert_eq!(metrics.query_total.load(Ordering::Relaxed), 1);
     assert_eq!(metrics.success_total.load(Ordering::Relaxed), 1);
     assert_eq!(metrics.latency_count.load(Ordering::Relaxed), 1);
-    assert_eq!(metrics.upstreams[0].bogus_total.load(Ordering::Relaxed), 0);
+    assert_eq!(metrics.upstreams[0].bogus_count(), 0);
 }
 
 #[tokio::test]
@@ -986,7 +999,7 @@ async fn single_discards_bogus_answer() {
     assert_eq!(metrics.success_total.load(Ordering::Relaxed), 0);
     assert_eq!(metrics.error_total.load(Ordering::Relaxed), 1);
     assert_eq!(metrics.bogus_answer_total.load(Ordering::Relaxed), 1);
-    assert_eq!(metrics.upstreams[0].bogus_total.load(Ordering::Relaxed), 1);
+    assert_eq!(metrics.upstreams[0].bogus_count(), 1);
     assert_eq!(metrics.latency_count.load(Ordering::Relaxed), 1);
 }
 
@@ -1040,8 +1053,8 @@ async fn balanced_skips_bogus_answer_and_selects_real_one() {
         vec![IpAddr::from(Ipv4Addr::new(192, 0, 2, 1))]
     );
     assert_eq!(metrics.bogus_answer_total.load(Ordering::Relaxed), 1);
-    assert_eq!(metrics.upstreams[0].bogus_total.load(Ordering::Relaxed), 1);
-    assert_eq!(metrics.upstreams[1].bogus_total.load(Ordering::Relaxed), 0);
+    assert_eq!(metrics.upstreams[0].bogus_count(), 1);
+    assert_eq!(metrics.upstreams[1].bogus_count(), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1069,7 +1082,7 @@ async fn bogus_drops_are_counted_when_selection_is_cancelled() {
         _ = tokio::time::sleep(Duration::from_millis(10)) => {}
     }
     drop(request);
-    assert_eq!(metrics.upstreams[0].bogus_total.load(Ordering::Relaxed), 1);
+    assert_eq!(metrics.upstreams[0].bogus_count(), 1);
     assert_eq!(metrics.bogus_answer_total.load(Ordering::Relaxed), 1);
 }
 
@@ -1105,8 +1118,8 @@ async fn fastest_skips_bogus_answer() {
         vec![IpAddr::from(Ipv4Addr::new(192, 0, 2, 1))]
     );
     assert_eq!(metrics.bogus_answer_total.load(Ordering::Relaxed), 1);
-    assert_eq!(metrics.upstreams[0].bogus_total.load(Ordering::Relaxed), 1);
-    assert_eq!(metrics.upstreams[1].bogus_total.load(Ordering::Relaxed), 0);
+    assert_eq!(metrics.upstreams[0].bogus_count(), 1);
+    assert_eq!(metrics.upstreams[1].bogus_count(), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1138,8 +1151,8 @@ async fn consensus_does_not_count_bogus_answer_as_positive() {
     assert!(matches!(step, ExecStep::Next));
     assert_eq!(response.rcode(), Rcode::NXDomain);
     assert_eq!(metrics.bogus_answer_total.load(Ordering::Relaxed), 1);
-    assert_eq!(metrics.upstreams[0].bogus_total.load(Ordering::Relaxed), 1);
-    assert_eq!(metrics.upstreams[1].bogus_total.load(Ordering::Relaxed), 0);
+    assert_eq!(metrics.upstreams[0].bogus_count(), 1);
+    assert_eq!(metrics.upstreams[1].bogus_count(), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1174,8 +1187,8 @@ async fn all_bogus_upstreams_fail_with_dropped_count() {
     assert!(context.response().is_none());
     assert_eq!(metrics.bogus_answer_total.load(Ordering::Relaxed), 2);
     assert_eq!(metrics.error_total.load(Ordering::Relaxed), 1);
-    assert_eq!(metrics.upstreams[0].bogus_total.load(Ordering::Relaxed), 1);
-    assert_eq!(metrics.upstreams[1].bogus_total.load(Ordering::Relaxed), 1);
+    assert_eq!(metrics.upstreams[0].bogus_count(), 1);
+    assert_eq!(metrics.upstreams[1].bogus_count(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1212,6 +1225,276 @@ async fn mixed_bogus_and_transport_error_reports_both() {
     assert!(context.response().is_none());
     assert_eq!(metrics.bogus_answer_total.load(Ordering::Relaxed), 1);
     assert_eq!(metrics.error_total.load(Ordering::Relaxed), 1);
-    assert_eq!(metrics.upstreams[0].bogus_total.load(Ordering::Relaxed), 1);
-    assert_eq!(metrics.upstreams[1].bogus_total.load(Ordering::Relaxed), 0);
+    assert_eq!(metrics.upstreams[0].bogus_count(), 1);
+    assert_eq!(metrics.upstreams[1].bogus_count(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn fastest_selection_records_adopted_upstream() {
+    let metrics = test_metrics();
+    let forwarder = ConcurrentForwarder {
+        tag: "forward-test".to_string(),
+        active_concurrent: 2,
+        upstreams: vec![
+            Arc::new(MockUpstream::response(Rcode::NXDomain, Duration::ZERO)),
+            Arc::new(MockUpstream::ok_with_answer(Duration::from_millis(20))),
+        ],
+        short_circuit: false,
+        response_selection: ResponseSelectionMode::Fastest,
+        bogus: BogusAnswerFilter::default(),
+        metrics: metrics.clone(),
+    };
+
+    let mut context = make_context();
+    forwarder.execute(&mut context).await.unwrap();
+
+    assert_eq!(
+        context.response().expect("response must exist").rcode(),
+        Rcode::NXDomain
+    );
+    assert_eq!(adopted_counts(&metrics), vec![1, 0]);
+    assert_adopted_matches_success(&metrics);
+}
+
+#[tokio::test(start_paused = true)]
+async fn balanced_selection_records_adopted_positive_upstream() {
+    let metrics = test_metrics();
+    let forwarder = ConcurrentForwarder {
+        tag: "forward-test".to_string(),
+        active_concurrent: 2,
+        upstreams: vec![
+            Arc::new(MockUpstream::response(Rcode::NXDomain, Duration::ZERO)),
+            Arc::new(MockUpstream::ok_with_answer(Duration::from_millis(20))),
+        ],
+        short_circuit: false,
+        response_selection: ResponseSelectionMode::Balanced,
+        bogus: BogusAnswerFilter::default(),
+        metrics: metrics.clone(),
+    };
+
+    let mut context = make_context();
+    forwarder.execute(&mut context).await.unwrap();
+
+    assert_eq!(
+        context.response().expect("response must exist").rcode(),
+        Rcode::NoError
+    );
+    assert_eq!(adopted_counts(&metrics), vec![0, 1]);
+    assert_adopted_matches_success(&metrics);
+}
+
+#[tokio::test(start_paused = true)]
+async fn balanced_selection_records_adopted_negative_upstream_after_grace() {
+    let metrics = test_metrics();
+    let forwarder = ConcurrentForwarder {
+        tag: "forward-test".to_string(),
+        active_concurrent: 2,
+        upstreams: vec![
+            Arc::new(MockUpstream::response(Rcode::NXDomain, Duration::ZERO)),
+            Arc::new(MockUpstream::ok_with_answer(Duration::from_millis(200))),
+        ],
+        short_circuit: false,
+        response_selection: ResponseSelectionMode::Balanced,
+        bogus: BogusAnswerFilter::default(),
+        metrics: metrics.clone(),
+    };
+
+    let mut context = make_context();
+    forwarder.execute(&mut context).await.unwrap();
+
+    assert_eq!(
+        context.response().expect("response must exist").rcode(),
+        Rcode::NXDomain
+    );
+    assert_eq!(adopted_counts(&metrics), vec![1, 0]);
+    assert_adopted_matches_success(&metrics);
+}
+
+#[tokio::test(start_paused = true)]
+async fn prefer_positive_records_adopted_late_positive_upstream() {
+    let metrics = test_metrics();
+    let forwarder = ConcurrentForwarder {
+        tag: "forward-test".to_string(),
+        active_concurrent: 2,
+        upstreams: vec![
+            Arc::new(MockUpstream::response(Rcode::NXDomain, Duration::ZERO)),
+            Arc::new(MockUpstream::ok_with_answer(Duration::from_millis(20))),
+        ],
+        short_circuit: false,
+        response_selection: ResponseSelectionMode::PreferPositive,
+        bogus: BogusAnswerFilter::default(),
+        metrics: metrics.clone(),
+    };
+
+    let mut context = make_context();
+    forwarder.execute(&mut context).await.unwrap();
+
+    assert_eq!(
+        context.response().expect("response must exist").rcode(),
+        Rcode::NoError
+    );
+    assert_eq!(adopted_counts(&metrics), vec![0, 1]);
+    assert_adopted_matches_success(&metrics);
+}
+
+#[tokio::test(start_paused = true)]
+async fn consensus_negative_votes_record_last_voter_as_adopted() {
+    let metrics = Arc::new(ForwardMetrics::new(
+        "forward-test".to_string(),
+        vec!["u0".to_string(), "u1".to_string(), "u2".to_string()],
+    ));
+    let forwarder = ConcurrentForwarder {
+        tag: "forward-test".to_string(),
+        active_concurrent: 3,
+        upstreams: vec![
+            Arc::new(MockUpstream::response(Rcode::NXDomain, Duration::ZERO)),
+            Arc::new(MockUpstream::response(
+                Rcode::NXDomain,
+                Duration::from_millis(20),
+            )),
+            Arc::new(MockUpstream::ok_with_answer(Duration::from_millis(200))),
+        ],
+        short_circuit: false,
+        response_selection: ResponseSelectionMode::Consensus,
+        bogus: BogusAnswerFilter::default(),
+        metrics: metrics.clone(),
+    };
+
+    let mut context = make_context();
+    forwarder.execute(&mut context).await.unwrap();
+
+    assert_eq!(
+        context.response().expect("response must exist").rcode(),
+        Rcode::NXDomain
+    );
+    assert_eq!(adopted_counts(&metrics), vec![0, 1, 0]);
+    assert_adopted_matches_success(&metrics);
+}
+
+#[tokio::test(start_paused = true)]
+async fn incomplete_alias_selection_recorded_as_adopted() {
+    let metrics = test_metrics();
+    let forwarder = ConcurrentForwarder {
+        tag: "forward-test".to_string(),
+        active_concurrent: 2,
+        upstreams: vec![
+            Arc::new(MockUpstream::ok_with_cname_answer(Duration::ZERO)),
+            Arc::new(MockUpstream::response(
+                Rcode::NXDomain,
+                Duration::from_millis(20),
+            )),
+        ],
+        short_circuit: false,
+        response_selection: ResponseSelectionMode::Balanced,
+        bogus: BogusAnswerFilter::default(),
+        metrics: metrics.clone(),
+    };
+
+    let mut context = make_context();
+    forwarder.execute(&mut context).await.unwrap();
+
+    assert_eq!(
+        metrics
+            .incomplete_alias_selected_total
+            .load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(adopted_counts(&metrics), vec![1, 0]);
+    assert_adopted_matches_success(&metrics);
+}
+
+#[tokio::test(start_paused = true)]
+async fn bogus_drops_do_not_increment_adopted() {
+    let metrics = test_metrics();
+    let forwarder = ConcurrentForwarder {
+        tag: "forward-test".to_string(),
+        active_concurrent: 2,
+        upstreams: vec![
+            Arc::new(MockUpstream::ok_with_a(
+                Duration::ZERO,
+                Ipv4Addr::UNSPECIFIED,
+            )),
+            Arc::new(MockUpstream::ok_with_answer(Duration::from_millis(20))),
+        ],
+        short_circuit: false,
+        response_selection: ResponseSelectionMode::Balanced,
+        bogus: bogus_filter("0.0.0.0/8"),
+        metrics: metrics.clone(),
+    };
+
+    let mut context = make_context();
+    forwarder.execute(&mut context).await.unwrap();
+
+    assert_eq!(adopted_counts(&metrics), vec![0, 1]);
+    assert_eq!(metrics.upstreams[0].bogus_count(), 1);
+    assert_adopted_matches_success(&metrics);
+}
+
+#[tokio::test(start_paused = true)]
+async fn all_bogus_upstreams_do_not_increment_adopted() {
+    let metrics = test_metrics();
+    let forwarder = ConcurrentForwarder {
+        tag: "forward-test".to_string(),
+        active_concurrent: 2,
+        upstreams: vec![
+            Arc::new(MockUpstream::ok_with_a(
+                Duration::ZERO,
+                Ipv4Addr::UNSPECIFIED,
+            )),
+            Arc::new(MockUpstream::ok_with_a(
+                Duration::from_millis(20),
+                Ipv4Addr::new(127, 0, 0, 1),
+            )),
+        ],
+        short_circuit: false,
+        response_selection: ResponseSelectionMode::Balanced,
+        bogus: bogus_filter("0.0.0.0/8, 127.0.0.0/8"),
+        metrics: metrics.clone(),
+    };
+
+    let mut context = make_context();
+    forwarder.execute(&mut context).await.unwrap_err();
+
+    assert_eq!(adopted_counts(&metrics), vec![0, 0]);
+    assert_adopted_matches_success(&metrics);
+}
+
+#[tokio::test]
+async fn single_success_records_adopted_upstream() {
+    let metrics = test_metrics();
+    let forwarder = SingleDnsForwarder {
+        tag: "forward-test".to_string(),
+        upstream: Box::new(MockUpstream::ok()),
+        short_circuit: false,
+        bogus: BogusAnswerFilter::default(),
+        metrics: metrics.clone(),
+    };
+
+    let mut context = make_context();
+    forwarder.execute(&mut context).await.unwrap();
+
+    assert_eq!(adopted_counts(&metrics), vec![1, 0]);
+    assert_adopted_matches_success(&metrics);
+}
+
+#[tokio::test]
+async fn single_bogus_drop_does_not_increment_adopted() {
+    let metrics = test_metrics();
+    let forwarder = SingleDnsForwarder {
+        tag: "forward-test".to_string(),
+        upstream: Box::new(MockUpstream::ok_with_a(
+            Duration::ZERO,
+            Ipv4Addr::UNSPECIFIED,
+        )),
+        short_circuit: false,
+        bogus: bogus_filter("0.0.0.0/8"),
+        metrics: metrics.clone(),
+    };
+
+    let mut context = make_context();
+    forwarder.execute(&mut context).await.unwrap_err();
+
+    assert_eq!(adopted_counts(&metrics), vec![0, 0]);
+    assert_eq!(metrics.upstreams[0].success_count(), 1);
+    assert_eq!(metrics.success_total.load(Ordering::Relaxed), 0);
 }

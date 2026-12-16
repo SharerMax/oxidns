@@ -307,10 +307,13 @@ Per-upstream series are also exported with an `upstream` label (the upstream tag
 - `forward_upstream_error_total`
 - `forward_upstream_timeout_total`
 - `forward_upstream_bogus_total`
+- `forward_upstream_adopted_total`
 - `forward_upstream_latency_count`
 - `forward_upstream_latency_sum_ms`
 
 `forward_upstream_bogus_total` counts discarded answers per upstream, which helps identify an upstream that keeps returning polluted addresses; single-upstream configurations also increment it.
+
+`forward_upstream_adopted_total` counts how many times this upstream's response was selected by the forward plugin as the answer returned for a query: selected incomplete CNAME alias responses count, while failed queries, bogus-dropped responses, and unselected upstreams do not; single-upstream configurations also increment it. Use `forward_query_total` as the denominator for the overall adoption rate, or `forward_success_total` (or the sum of `forward_upstream_adopted_total` across upstreams) for the share of selected answers (which sums to 100%).
 
 ### Typical Uses
 
@@ -382,6 +385,8 @@ For A/AAAA and other non-CNAME queries, cache admission requires the requested t
   - `lazy_cache_ttl` defines the stale reply TTL and keeps entries briefly available after freshness expires.
   - Stale hits trigger an asynchronous background refresh.
   - This setting does not shorten the original fresh TTL.
+  - The effective expiry is `max(original TTL, lazy_cache_ttl)`: when the original TTL is already longer, the entry expires as a whole when freshness ends and has no extra stale window. Set `lazy_cache_ttl` above those domains' original TTL to keep a stale fallback for long-TTL records.
+  - Without `short_circuit`, a stale hit continues through the downstream chain; any response produced downstream is not written back into this cache (the background refresh performs the update).
 
 #### `dump_file`
 

@@ -354,10 +354,13 @@ import PluginAvailability from "@site/src/components/PluginAvailability";
 - `forward_upstream_error_total`
 - `forward_upstream_timeout_total`
 - `forward_upstream_bogus_total`
+- `forward_upstream_adopted_total`
 - `forward_upstream_latency_count`
 - `forward_upstream_latency_sum_ms`
 
 `forward_upstream_bogus_total` 按上游统计因 answer 地址命中 `bogus_answer_ips` 而被丢弃的应答，可用于定位持续返回污染地址的上游；单上游配置同样计入。
+
+`forward_upstream_adopted_total` 统计该上游的应答被 forward 插件选中作为本次查询返回结果的次数：被选中的不完整 CNAME 别名应答同样计入，失败查询、全部 bogus 丢弃和未选中的上游不计入；单上游配置同样计入。以 `forward_query_total` 为分母得到整体采用率，以 `forward_success_total` 或所有上游 `forward_upstream_adopted_total` 之和为分母得到胜出份额（合计 100%）。
 
 ### 常见用途
 
@@ -431,6 +434,8 @@ import PluginAvailability from "@site/src/components/PluginAvailability";
   - `lazy_cache_ttl` 决定 stale 回包 TTL，并允许在原始 TTL 过期后短时间返回 stale 响应。
   - stale 命中会在后台异步刷新缓存。
   - 该配置不会缩短原始 fresh TTL。
+  - 条目过期时间取 `max(原始 TTL, lazy_cache_ttl)`：当原始 TTL 已大于 `lazy_cache_ttl` 时，fresh 窗口结束后条目直接整体过期，不会有额外的 stale 窗口；如需为长 TTL 域名保留 stale 兜底，应把 `lazy_cache_ttl` 设得比这些域名的原始 TTL 更长。
+  - 未开启 `short_circuit` 时，stale 命中后链会继续执行下游；下游产生的新响应不会回写本缓存（由后台刷新负责更新）。
 
 #### `dump_file`
 
