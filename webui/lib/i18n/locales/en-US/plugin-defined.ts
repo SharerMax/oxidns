@@ -42,6 +42,18 @@ export const enUSPluginDefined = {
           description: "Specify the UDP listening address.",
           example: "0.0.0.0:53",
         },
+        workers: {
+          label: "Concurrent workers",
+          description:
+            "Number of concurrent SO_REUSEPORT UDP receive loops; defaults to available_parallelism().clamp(1, 8) on Linux and 1 on other platforms or ephemeral port :0.",
+          example: "4",
+        },
+        socket_buffer_size: {
+          label: "Socket buffer size",
+          description:
+            "Receive and send buffer size of each worker socket, such as 128kb, 256KiB or 1mb; defaults to 128 KiB, at most 4 MiB. Usually does not need to be set.",
+          example: "256kb",
+        },
       },
       metrics: {
         labels: {
@@ -516,7 +528,7 @@ export const enUSPluginDefined = {
           forward_query_total:
             "The total number of queries initiated by the forwarding executor.",
           forward_success_total:
-            "The number of forward queries that selected a DNS response.",
+            "The number of forward queries whose response source was selected by the forward plugin; downstream executors may still modify or replace the response.",
           forward_error_total:
             "The number of forward queries that failed to select a DNS response.",
           forward_timeout_total:
@@ -540,7 +552,7 @@ export const enUSPluginDefined = {
           forward_upstream_bogus_total:
             "The number of responses from this upstream discarded because an answer address matched bogus_answer_ips.",
           forward_upstream_adopted_total:
-            "The number of forward queries whose selected response came from this upstream; failed queries and discarded responses are excluded.",
+            "The number of times this upstream's response was selected by the forward plugin as the answer source; downstream executors may still modify or replace the response, and failed queries or discarded responses are not included.",
           forward_upstream_latency_count:
             "The number of requests included in this upstream latency statistics.",
           forward_upstream_latency_sum_ms:

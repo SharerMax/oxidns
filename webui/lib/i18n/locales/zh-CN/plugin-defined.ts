@@ -38,6 +38,18 @@ export const zhCNPluginDefined = {
           description: "指定 UDP 监听地址。",
           example: "0.0.0.0:53",
         },
+        workers: {
+          label: "并发 Worker 数",
+          description:
+            "指定并发 SO_REUSEPORT UDP 接收循环数；省略时 Linux 默认按 CPU 核心数自动设为 1~8，其他平台或随机端口 :0 默认为 1。",
+          example: "4",
+        },
+        socket_buffer_size: {
+          label: "Socket 缓冲区大小",
+          description:
+            "每个 worker socket 的收发缓冲区大小，如 128kb、256KiB、1mb；默认 128 KiB，最大 4 MiB，通常无需配置。",
+          example: "256kb",
+        },
       },
       metrics: {
         labels: {
@@ -470,7 +482,8 @@ export const zhCNPluginDefined = {
         },
         help: {
           forward_query_total: "转发执行器发起的查询总数。",
-          forward_success_total: "选出 DNS 应答的转发查询总数。",
+          forward_success_total:
+            "被 forward 插件选中作为应答来源的转发查询总数；后续 executor 仍可能修改或替换该应答。",
           forward_error_total: "未能选出 DNS 应答的转发查询总数。",
           forward_timeout_total: "因超时未得到上游响应的查询总数。",
           forward_incomplete_alias_selected_total:
@@ -487,7 +500,7 @@ export const zhCNPluginDefined = {
           forward_upstream_bogus_total:
             "该上游应答因 answer 中的地址命中 bogus_answer_ips 而被丢弃的次数。",
           forward_upstream_adopted_total:
-            "该上游的应答被 forward 插件选中作为本次查询返回结果的次数；失败查询与被丢弃的应答不计入。",
+            "该上游的应答被 forward 插件选中作为应答来源的次数；后续 executor 仍可能修改或替换该应答，失败查询与被丢弃的应答不计入。",
           forward_upstream_latency_count: "纳入该上游延迟统计的请求数。",
           forward_upstream_latency_sum_ms: "该上游所有请求的总延迟（毫秒）。",
         },
