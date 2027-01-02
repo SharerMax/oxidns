@@ -2253,6 +2253,11 @@ export const ruRUPluginDefined = {
           label: "Тайм-аут",
           description: "Тайм-аут загрузки.",
         },
+        retries: {
+          label: "Повторы",
+          description:
+            "Сколько раз повторить загрузку после ошибки соединения, тайм-аута или ошибки сервера; задержка каждый раз удваивается.",
+        },
         outbound: {
           label: "Профиль исходящих подключений",
           description:
@@ -2279,6 +2284,7 @@ export const ruRUPluginDefined = {
           download_success_total: "Успешные загрузки",
           download_failure_total: "Неудачные загрузки",
           download_timeout_total: "Тайм-ауты загрузки",
+          download_retry_total: "Повторы загрузки",
         },
         help: {
           download_success_total:
@@ -2287,6 +2293,8 @@ export const ruRUPluginDefined = {
             "Общее число неудачных загрузок (без учёта тайм-аутов).",
           download_timeout_total:
             "Общее число загрузок файлов, прерванных по тайм-ауту.",
+          download_retry_total:
+            "Общее число повторных попыток загрузки файлов независимо от результата.",
         },
       },
     },
@@ -2950,6 +2958,31 @@ export const ruRUPluginDefined = {
         "selectors[]": {
           label: "Введите значение",
           example: "cn",
+        },
+      },
+    },
+    hosts_set: {
+      name: "Hosts Set",
+      description:
+        "Загружает набор правил доменных имён из стандартных файлов hosts",
+      fields: {
+        files: {
+          label: "Файлы hosts",
+          description: "Укажите файлы в стандартном формате hosts.",
+          example: "/etc/oxidns/hosts.txt",
+        },
+        "files[]": {
+          label: "Введите значение",
+          example: "/etc/oxidns/hosts.txt",
+        },
+        mode: {
+          label: "Режим совпадения",
+          description:
+            "Выберите, совпадает ли только само имя или также его поддомены.",
+          options: {
+            exact: "Точное совпадение",
+            suffix: "С поддоменами",
+          },
         },
       },
     },

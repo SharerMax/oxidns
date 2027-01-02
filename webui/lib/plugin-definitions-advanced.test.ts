@@ -132,7 +132,7 @@ const EXPECTED_ADVANCED_FIELDS: Record<string, string[]> = {
     "outbound",
     "socks5",
   ],
-  "executor/download": ["timeout", "outbound", "socks5"],
+  "executor/download": ["timeout", "retries", "outbound", "socks5"],
   "executor/cron": ["timezone"],
   "matcher/time": ["timezone"],
   "matcher/rate_limiter": ["mask4", "mask6"],
@@ -191,7 +191,7 @@ function collectRequiredAdvancedPaths(
 
 describe("plugin advanced field classification", () => {
   it("covers the complete plugin registry with the reviewed field paths", () => {
-    expect(pluginKindDefinitions).toHaveLength(69);
+    expect(pluginKindDefinitions).toHaveLength(70);
 
     const actual = Object.fromEntries(
       pluginKindDefinitions

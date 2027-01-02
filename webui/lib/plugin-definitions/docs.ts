@@ -536,6 +536,8 @@ export const pluginFieldDocs = {
       "- 类型：`string`；必填：否；默认值：从 URL 路径推导\n- 作用：下载项的目标文件名。",
     timeout:
       "- 类型：`duration`；必填：否；默认值：`30s`\n- 作用：下载超时时间。",
+    retries:
+      "- 类型：`integer`；必填：否；默认值：`0`；最大值：`10`\n- 作用：单个下载项遇到连接错误、超时、HTTP `5xx`、`429` 或 `408` 后的重试次数；其他失败不重试。\n- 说明：重试前的等待时间依次为 1s、2s、4s……最长 30s；每次尝试都使用完整的 `timeout`。启动时补齐缺失文件也会重试，会相应推迟启动。",
     outbound:
       "- 类型：`string`；必填：否；默认值：无\n- 作用：引用 `network.outbound.profiles` 中的出站配置，用于统一控制下载解析器和代理。\n- 说明：同时配置 `outbound` 和 `socks5` 时，`socks5` 会覆盖 profile 代理但保留 profile resolver。",
     socks5:
@@ -671,6 +673,11 @@ export const pluginFieldDocs = {
     file: "- 类型：`string`；必填：是\n- 作用：指定 `geosite.dat` 文件路径。",
     selectors:
       "- 类型：`array`；必填：否；默认值：空数组\n- 作用：按 code 提取部分规则，也支持 `code@attribute` 语法按 attribute 进一步过滤。\n- 行为：\n  - 大小写不敏感精确匹配。\n  - 多个 selector 取并集。\n  - 未设置或空数组时，加载整个 dat 文件的全部规则并集。\n  - 例如 `category-games@cn` 表示只提取 `category-games` 中带 `cn` attribute 的规则。",
+  },
+  hosts_set: {
+    files:
+      "- 类型：`array`；必填：是\n- 作用：指定 hosts 格式文件路径列表。\n- 文件要求：\n  - 每行格式为 `<IP> <hostname> [aliases...]`，`#` 之后的内容视为注释。\n  - 忽略 IP 部分。\n  - 忽略不含 `.` 的名称和本身就是 IP 的名称，例如 `localhost`、`0.0.0.0`。\n- 运行影响：\n  - 文件内容会在初始化或 `reload_provider` 时重新读取。\n  - 不以 IP 开头的行和无效主机名会汇总告警并跳过；若因此没有任何可用主机名，reload 保留上次非空快照。",
+    mode: "- 类型：`string`；必填：否；默认值：`exact`\n- 作用：选择主机名的匹配方式。\n- 可选值：\n  - `exact`：只匹配主机名本身。\n  - `suffix`：同时匹配其子域名。",
   },
   adguard_rule: {
     rules:

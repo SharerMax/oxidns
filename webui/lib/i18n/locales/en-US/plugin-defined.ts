@@ -2246,6 +2246,11 @@ export const enUSPluginDefined = {
           label: "Timeout",
           description: "Download timeout.",
         },
+        retries: {
+          label: "Retries",
+          description:
+            "How many times a download is tried again after a connection error, a timeout or a server error, waiting twice as long each time.",
+        },
         outbound: {
           label: "Outbound profile",
           description:
@@ -2272,6 +2277,7 @@ export const enUSPluginDefined = {
           download_success_total: "Download successful",
           download_failure_total: "Download failed",
           download_timeout_total: "Download timeout",
+          download_retry_total: "Download retries",
         },
         help: {
           download_success_total:
@@ -2280,6 +2286,8 @@ export const enUSPluginDefined = {
             "The total number of failed downloads (excluding timeouts).",
           download_timeout_total:
             "The total number of file downloads interrupted by timeouts.",
+          download_retry_total:
+            "The total number of retry attempts of file downloads, whatever their outcome.",
         },
       },
     },
@@ -2935,6 +2943,30 @@ export const enUSPluginDefined = {
         "selectors[]": {
           label: "Enter value",
           example: "cn",
+        },
+      },
+    },
+    hosts_set: {
+      name: "Hosts Set",
+      description: "Load a domain rule set from standard hosts files",
+      fields: {
+        files: {
+          label: "Hosts files",
+          description: "Specify the files in standard hosts format.",
+          example: "/etc/oxidns/hosts.txt",
+        },
+        "files[]": {
+          label: "Enter value",
+          example: "/etc/oxidns/hosts.txt",
+        },
+        mode: {
+          label: "Match mode",
+          description:
+            "Choose whether a hostname matches only itself or its subdomains as well.",
+          options: {
+            exact: "Exact",
+            suffix: "With subdomains",
+          },
         },
       },
     },

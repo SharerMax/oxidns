@@ -561,6 +561,8 @@ export const enUSDocs = {
       "- Type: `string`; Required: No; Default: Deduced from URL path\n- Function: The target file name of the download item.",
     timeout:
       "- Type: `duration`; Required: No; Default value: `30s`\n- Function: Download timeout.",
+    retries:
+      "- Type: `integer`; Required: No; Default: `0`; Maximum: `10`\n- Function: How many times an item is tried again after a connection error, a timeout, or HTTP `5xx`, `429` or `408`. Other failures are not retried.\n- Note: The delay before each retry is 1s, 2s, 4s and so on, up to 30s. Every attempt has the whole `timeout`. Files missing at startup are retried too, which delays startup.",
     outbound:
       "- Type: `string`; Required: No; Default: None\n- Function: Reference a profile from `network.outbound.profiles` to control download resolver and proxy settings.\n- Note: If both `outbound` and `socks5` are set, `socks5` overrides the profile proxy while preserving the profile resolver.",
     socks5:
@@ -695,6 +697,11 @@ export const enUSDocs = {
     file: "- Type: `string`; Required: Yes\n- Function: Specify the `geosite.dat` file path.",
     selectors:
       "- Type: `array`; Required: No; Default: empty array\n- Function: Extract some rules by code, and also support `code@attribute` syntax to further filter by attribute.\n- Behavior:\n  - Case-insensitive exact matches.\n  - Union of multiple selectors.\n  - When not set or empty array, loads the union of all rules for the entire dat file.\n  - For example, `category-games@cn` means to extract only the rules with `cn` attribute in `category-games`.",
+  },
+  hosts_set: {
+    files:
+      "- Type: `array`; Required: Yes\n- Function: Specify the files in hosts format.\n- File requirements:\n  - Each line is `<IP> <hostname> [aliases...]`, and everything after `#` is a comment.\n  - The IP address is ignored.\n  - Names without a dot and names that are IP addresses are ignored, such as `localhost` and `0.0.0.0`.\n- Operational impact:\n  - The files are re-read during initialization or `reload_provider`.\n  - Lines that do not start with an IP address and invalid hostnames are skipped with summarized warnings; if that leaves no usable hostname, reload retains the previous non-empty snapshot.",
+    mode: "- Type: `string`; Required: No; Default: `exact`\n- Function: Choose what a hostname matches.\n- Values:\n  - `exact`: only the hostname itself.\n  - `suffix`: its subdomains as well.",
   },
   adguard_rule: {
     rules:
